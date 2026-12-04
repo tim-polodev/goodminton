@@ -78,6 +78,7 @@ def _draw_minimap(
     active_shot: ShotMetrics | None,
     player_names: dict[str, str] | None = None,
     top_y: int = 24,
+    shuttle_trail: list[tuple[float, float, float | None]] | None = None,
 ) -> None:
     h, w = frame.shape[:2]
     map_w = max(140, int(w * 0.19))
@@ -165,6 +166,32 @@ def _draw_minimap(
         e_pt = to_px(active_shot.landing_xy[0], active_shot.landing_xy[1])
         cv2.line(frame, s_pt, e_pt, (0, 255, 255), 2, cv2.LINE_AA)
         cv2.circle(frame, e_pt, 4, (0, 255, 255), -1)
+
+    if shuttle_trail:
+        clip_pts: list[tuple[int, int]] = []
+        for cx, cy, _ in shuttle_trail:
+            raw_x, raw_y = to_px(cx, cy)
+            px = int(np.clip(raw_x, x0 - 6, x0 + map_w + 6))
+            py = int(np.clip(raw_y, y0 - 6, y0 + map_h + 6))
+            clip_pts.append((px, py))
+
+        for ti in range(1, len(clip_pts)):
+            alpha = ti / len(clip_pts)
+            cv2.line(
+                frame,
+                clip_pts[ti - 1],
+                clip_pts[ti],
+                (0, int(255 * alpha), 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+        cur_px, cur_py = clip_pts[-1]
+        cur_z = shuttle_trail[-1][2]
+        halo_r = int(np.clip(4.0 + (cur_z if cur_z is not None else 1.5) * 1.3, 4.0, 11.0))
+        cv2.circle(frame, (cur_px, cur_py), halo_r, (140, 245, 255), 1, cv2.LINE_AA)
+        cv2.circle(frame, (cur_px, cur_py), 4, (15, 22, 28), -1, cv2.LINE_AA)
+        cv2.circle(frame, (cur_px, cur_py), 3, (0, 255, 255), -1, cv2.LINE_AA)
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -299,6 +326,9 @@ def render_annotated_video(
     trail: deque[tuple[int, int]] = deque(maxlen=12)
     last_shuttle_fidx = -999
     last_shuttle_px: tuple[int, int] | None = None
+    minimap_shuttle_trail: deque[tuple[float, float, float | None]] = deque(maxlen=12)
+    last_mm_fidx = -999
+    last_mm_xy: tuple[float, float] | None = None
     render_t0 = time.perf_counter()
     last_log = render_t0
     rendered_frames = 0
@@ -358,9 +388,9 @@ def render_annotated_video(
                 sp = shuttle_by_frame.get(f_idx)
                 if sp is not None and sp.visible and sp.x is not None and sp.y is not None:
                     pt_px = (int(round(sp.x)), int(round(sp.y)))
-                    if (f_idx - last_shuttle_fidx) > 4 or (
+                    if (f_idx - last_shuttle_fidx) > 2 or (
                         last_shuttle_px is not None
-                        and np.hypot(pt_px[0] - last_shuttle_px[0], pt_px[1] - last_shuttle_px[1]) > 220.0
+                        and np.hypot(pt_px[0] - last_shuttle_px[0], pt_px[1] - last_shuttle_px[1]) > 150.0
                     ):
                         trail.clear()
                     trail.append(pt_px)
@@ -370,8 +400,21 @@ def render_annotated_video(
                         alpha = ti / len(trail)
                         cv2.line(canvas, trail[ti - 1], trail[ti], (0, int(255 * alpha), 255), 2, cv2.LINE_AA)
                     cv2.circle(canvas, pt_px, 7, (0, 255, 255), 2, cv2.LINE_AA)
-                elif (f_idx - last_shuttle_fidx) > 4:
+                elif (f_idx - last_shuttle_fidx) > 2:
                     trail.clear()
+
+                if sp is not None and sp.visible and sp.court_xy is not None:
+                    cx, cy = float(sp.court_xy[0]), float(sp.court_xy[1])
+                    if (f_idx - last_mm_fidx) > 2 or (
+                        last_mm_xy is not None
+                        and float(np.hypot(cx - last_mm_xy[0], cy - last_mm_xy[1])) > 3.5
+                    ):
+                        minimap_shuttle_trail.clear()
+                    minimap_shuttle_trail.append((cx, cy, sp.height_m))
+                    last_mm_fidx = f_idx
+                    last_mm_xy = (cx, cy)
+                elif (f_idx - last_mm_fidx) > 2:
+                    minimap_shuttle_trail.clear()
 
                 active_shot: ShotMetrics | None = None
                 if show_score_hud:
@@ -438,6 +481,7 @@ def render_annotated_video(
                     active_shot,
                     player_names=names,
                     top_y=96 if show_score_hud else 24,
+                    shuttle_trail=list(minimap_shuttle_trail) if minimap_shuttle_trail else None,
                 )
                 proc.stdin.write(canvas.tobytes())
                 rendered_frames += 1

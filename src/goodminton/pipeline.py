@@ -14,6 +14,7 @@ from goodminton.core.config import PipelineConfig, resolve_torch_device
 from goodminton.core.interfaces import PlayerDetectorBackend, ScoreRefinerBackend, ShuttleTrackerBackend
 from goodminton.core.types import CalibrationData, FramePlayers, MatchAnalysis
 from goodminton.physics.hits import detect_hits
+from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
 from goodminton.players.detector import YoloPosePlayerDetector
 from goodminton.players.slot_tracker import refine_player_tracks
 from goodminton.shuttle.postprocess import clean_shuttle_track
@@ -201,9 +202,25 @@ def run_analysis(
                     FramePlayers(frame_idx=f_i, timestamp_s=round(t_s, 4), players=pl)
                 )
         if use_chunk_shuttle:
-            raw_shuttle.extend(
-                s_trk.process_frames_chunk(buf_frames, buf_idx, buf_ts, median_bg, cal)  # type: ignore[attr-defined]
-            )
+            if isinstance(s_trk, TrackNetV3OnnxTracker):
+                batch_player_boxes = [
+                    [(p.team, p.bbox_xyxy) for p in fp.players]
+                    for fp in frame_players[-len(buf_frames) :]
+                ]
+                raw_shuttle.extend(
+                    s_trk.process_frames_chunk(
+                        buf_frames,
+                        buf_idx,
+                        buf_ts,
+                        median_bg,
+                        cal,
+                        player_boxes=batch_player_boxes,
+                    )
+                )
+            else:
+                raw_shuttle.extend(
+                    s_trk.process_frames_chunk(buf_frames, buf_idx, buf_ts, median_bg, cal)  # type: ignore[attr-defined]
+                )
         buf_frames.clear()
         buf_idx.clear()
         buf_ts.clear()
@@ -280,7 +297,17 @@ def run_analysis(
             start_s=start_s,
             duration_s=duration_s,
         )
-    shuttle_track = clean_shuttle_track(raw_shuttle)
+    shuttle_track = clean_shuttle_track(
+        raw_shuttle,
+        frame_players=frame_players,
+        min_conf=cfg.tracknet_conf_threshold,
+    )
+    shuttle_track = reconstruct_shuttle_3d_track(
+        shuttle_track,
+        frame_players,
+        cal,
+        v_terminal=cfg.shuttle_terminal_velocity_mps,
+    )
     _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
     # 4. Hit detection, 3D speed, rally FSM & scoring (optional)

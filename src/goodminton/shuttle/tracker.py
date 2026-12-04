@@ -126,36 +126,121 @@ def _letterbox_patch(
     return chw, meta
 
 
-def _heatmap_to_full_coords(
-    hm: np.ndarray, meta: dict[str, float], conf_thresh: float
-) -> tuple[float | None, float | None, float]:
-    """Decode single (TN_H, TN_W) heatmap into full-frame pixel coordinates."""
-    hmap = hm.astype(np.float32)
+def _extract_heatmap_peaks(
+    hm: np.ndarray,
+    meta: dict[str, float],
+    conf_thresh: float,
+    max_peaks: int = 4,
+    nms_radius: int = 10,
+) -> list[tuple[float, float, float]]:
+    """Decode up to `max_peaks` NMS-separated maxima >= `conf_thresh` into full-frame coords."""
+    hmap = hm.astype(np.float32, copy=True)
     hmin, hmax = float(np.min(hmap)), float(np.max(hmap))
     if hmin < -0.05 or hmax > 1.05:
         hmap = 1.0 / (1.0 + np.exp(-np.clip(hmap, -20.0, 20.0)))
 
-    flat_idx = int(np.argmax(hmap))
-    vy, ux = divmod(flat_idx, TN_W)
-    peak = float(hmap[vy, ux])
-    if peak < conf_thresh:
-        return None, None, peak
+    peaks: list[tuple[float, float, float]] = []
+    for _ in range(max_peaks):
+        flat_idx = int(np.argmax(hmap))
+        vy, ux = divmod(flat_idx, TN_W)
+        peak = float(hmap[vy, ux])
+        if peak < conf_thresh:
+            break
 
-    # Sub-pixel centroid over a 5x5 neighborhood around peak
-    x_a, x_b = max(0, ux - 2), min(TN_W, ux + 3)
-    y_a, y_b = max(0, vy - 2), min(TN_H, vy + 3)
-    patch = np.maximum(hmap[y_a:y_b, x_a:x_b] - conf_thresh * 0.5, 0.0)
-    mass = float(np.sum(patch))
-    if mass > 1e-6:
-        yy, xx = np.mgrid[y_a:y_b, x_a:x_b]
-        ux_sub = float(np.sum(xx * patch) / mass)
-        vy_sub = float(np.sum(yy * patch) / mass)
-    else:
-        ux_sub, vy_sub = float(ux), float(vy)
+        # Sub-pixel centroid over a 5x5 neighborhood around peak
+        x_a, x_b = max(0, ux - 2), min(TN_W, ux + 3)
+        y_a, y_b = max(0, vy - 2), min(TN_H, vy + 3)
+        patch = np.maximum(hmap[y_a:y_b, x_a:x_b] - conf_thresh * 0.5, 0.0)
+        mass = float(np.sum(patch))
+        if mass > 1e-6:
+            yy, xx = np.mgrid[y_a:y_b, x_a:x_b]
+            ux_sub = float(np.sum(xx * patch) / mass)
+            vy_sub = float(np.sum(yy * patch) / mass)
+        else:
+            ux_sub, vy_sub = float(ux), float(vy)
 
-    full_x = meta["x0"] + (ux_sub - meta["pad_x"]) / meta["scale"]
-    full_y = meta["y0"] + (vy_sub - meta["pad_y"]) / meta["scale"]
-    return full_x, full_y, peak
+        full_x = meta["x0"] + (ux_sub - meta["pad_x"]) / meta["scale"]
+        full_y = meta["y0"] + (vy_sub - meta["pad_y"]) / meta["scale"]
+        peaks.append((full_x, full_y, peak))
+
+        nx0, nx1 = max(0, ux - nms_radius), min(TN_W, ux + nms_radius + 1)
+        ny0, ny1 = max(0, vy - nms_radius), min(TN_H, vy + nms_radius + 1)
+        hmap[ny0:ny1, nx0:nx1] = 0.0
+    return peaks
+
+
+def _heatmap_to_full_coords(
+    hm: np.ndarray, meta: dict[str, float], conf_thresh: float
+) -> tuple[float | None, float | None, float]:
+    """Decode single (TN_H, TN_W) heatmap into full-frame pixel coordinates."""
+    peaks = _extract_heatmap_peaks(hm, meta, conf_thresh, max_peaks=1)
+    if not peaks:
+        return None, None, 0.0
+    return peaks[0]
+
+
+def _patch_temporal_motion_p90(
+    sub_frames: list[np.ndarray], idx: int, x: float, y: float, radius: int = 6
+) -> float:
+    """Measure local 90th-percentile pixel motion around `(x, y)` vs +/-2 frames in the chunk."""
+    n = len(sub_frames)
+    if n < 2:
+        return 255.0
+
+    cur_fr = sub_frames[idx]
+    h, w = cur_fr.shape[:2]
+    cx, cy = int(round(x)), int(round(y))
+    x0, x1 = max(0, cx - radius), min(w, cx + radius + 1)
+    y0, y1 = max(0, cy - radius), min(h, cy + radius + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+
+    ref_indices: list[int] = []
+    i_prev = max(0, idx - 2)
+    i_next = min(n - 1, idx + 2)
+    if i_prev != idx:
+        ref_indices.append(i_prev)
+    if i_next != idx and i_next not in ref_indices:
+        ref_indices.append(i_next)
+    if not ref_indices:
+        ref_indices.append(0 if idx > 0 else n - 1)
+
+    cur_patch = cur_fr[y0:y1, x0:x1].astype(np.int16)
+    max_diff = np.zeros(cur_patch.shape[:2], dtype=np.int16)
+    for r_i in ref_indices:
+        ref_patch = sub_frames[r_i][y0:y1, x0:x1].astype(np.int16)
+        d = np.max(np.abs(cur_patch - ref_patch), axis=2)
+        max_diff = np.maximum(max_diff, d)
+    return float(np.percentile(max_diff, 90))
+
+
+def _point_in_player_body_boxes(
+    x: float,
+    y: float,
+    boxes: list[tuple[str, tuple[float, float, float, float]]],
+) -> bool:
+    """Check whether `(x, y)` lies inside a player's body/shorts/racket-handle/shoe region."""
+    for team, (x1, y1, x2, y2) in boxes:
+        bh = max(1.0, y2 - y1)
+        if team == "near":
+            if (x1 - 12.0) <= x <= (x2 + 12.0) and (y1 + 0.18 * bh) <= y <= (y2 + 12.0):
+                return True
+        else:
+            if (x1 - 6.0) <= x <= (x2 + 6.0) and (y1 + 0.25 * bh) <= y <= (y2 + 6.0):
+                return True
+    return False
+
+
+def _point_near_any_player_reach(
+    x: float,
+    y: float,
+    boxes: list[tuple[str, tuple[float, float, float, float]]],
+) -> bool:
+    """Check whether `(x, y)` lies near any player's expanded reach box (for hit reversals)."""
+    for _team, (x1, y1, x2, y2) in boxes:
+        if (x1 - 60.0) <= x <= (x2 + 60.0) and (y1 - 90.0) <= y <= (y2 + 90.0):
+            return True
+    return False
 
 
 def _select_onnx_providers(
@@ -182,13 +267,15 @@ class TrackNetV3OnnxTracker:
         self,
         model_cache_dir: Path,
         preprocess_mode: str = "native_16x9",
-        conf_threshold: float = 0.35,
+        conf_threshold: float = 0.42,
         device: str = "auto",
+        min_temporal_motion: float = 16.0,
     ) -> None:
         self.model_cache_dir = model_cache_dir
         self.preprocess_mode = preprocess_mode
         self.conf_threshold = conf_threshold
         self.device = device
+        self.min_temporal_motion = min_temporal_motion
         self.active_provider: str = "uninitialized"
         self._session = None
         self._input_name: str = ""
@@ -196,14 +283,20 @@ class TrackNetV3OnnxTracker:
         self._bands: list[tuple[int, int, int, int]] = []
         self._bg_patches: list[tuple[np.ndarray, dict[str, float]]] = []
         self._last_vis_xy: tuple[float, float] | None = None
+        self._last_vis_vel: tuple[float, float] | None = None
         self._last_vis_frame: int = -999
+        self._last_vis_in_body: bool = False
+        self._consecutive_smooth: int = 0
 
     def reset_stream(self) -> None:
         self._stream_key = None
         self._bands = []
         self._bg_patches = []
         self._last_vis_xy = None
+        self._last_vis_vel = None
         self._last_vis_frame = -999
+        self._last_vis_in_body = False
+        self._consecutive_smooth = 0
 
     def _prepare_stream(
         self,
@@ -219,7 +312,10 @@ class TrackNetV3OnnxTracker:
         self._bg_patches = [_letterbox_patch(median_bg_bgr, b) for b in self._bands]
         self._stream_key = key
         self._last_vis_xy = None
+        self._last_vis_vel = None
         self._last_vis_frame = -999
+        self._last_vis_in_body = False
+        self._consecutive_smooth = 0
 
     def _ensure_session(self):
         if self._session is not None:
@@ -299,8 +395,9 @@ class TrackNetV3OnnxTracker:
         timestamps_s: list[float],
         median_bg_bgr: np.ndarray,
         calibration: CalibrationData | None = None,
+        player_boxes: list[list[tuple[str, tuple[float, float, float, float]]]] | None = None,
     ) -> list[ShuttlePoint]:
-        """Run TrackNetV3 across an arbitrary list of consecutive frames (processed in chunks of 8)."""
+        """Run TrackNetV3 across consecutive frames with multi-peak temporal motion & body suppression."""
         if not frames_bgr:
             return []
         self._prepare_stream(median_bg_bgr, calibration)
@@ -310,6 +407,7 @@ class TrackNetV3OnnxTracker:
             sub_frames = frames_bgr[start : start + TN_SEQ]
             sub_idx = frame_indices[start : start + TN_SEQ]
             sub_ts = timestamps_s[start : start + TN_SEQ]
+            sub_boxes = player_boxes[start : start + TN_SEQ] if player_boxes is not None else None
 
             band_hms: list[np.ndarray] = []
             for bi, band in enumerate(self._bands):
@@ -317,34 +415,96 @@ class TrackNetV3OnnxTracker:
                 band_hms.append(self._infer_band_chunk(self._bg_patches[bi][0], chws))
 
             for i, (f_idx, ts) in enumerate(zip(sub_idx, sub_ts)):
+                frame_boxes = sub_boxes[i] if sub_boxes is not None and i < len(sub_boxes) else []
                 best_score = -1.0
                 best_conf = 0.0
                 best_x: float | None = None
                 best_y: float | None = None
+                best_in_body = False
+
+                dt_prev = f_idx - self._last_vis_frame
+                if self._last_vis_xy is not None and 1 <= dt_prev <= 4:
+                    if self._last_vis_vel is not None and dt_prev <= 3:
+                        pred_x = self._last_vis_xy[0] + self._last_vis_vel[0] * dt_prev
+                        pred_y = self._last_vis_xy[1] + self._last_vis_vel[1] * dt_prev
+                    else:
+                        pred_x, pred_y = self._last_vis_xy
+                else:
+                    pred_x = pred_y = None  # type: ignore[assignment]
 
                 for bi in range(len(self._bands)):
-                    px, py, conf = _heatmap_to_full_coords(
-                        band_hms[bi][i], self._bg_patches[bi][1], self.conf_threshold
+                    peaks = _extract_heatmap_peaks(
+                        band_hms[bi][i],
+                        self._bg_patches[bi][1],
+                        self.conf_threshold,
+                        max_peaks=4,
                     )
-                    score = conf
-                    if (
-                        px is not None
-                        and py is not None
-                        and self._last_vis_xy is not None
-                        and 1 <= (f_idx - self._last_vis_frame) <= 4
-                    ):
-                        dist = float(np.hypot(px - self._last_vis_xy[0], py - self._last_vis_xy[1]))
-                        if dist <= 180.0:
-                            score += 0.12
-                    if score > best_score:
-                        best_score = score
-                        best_conf = conf
-                        best_x, best_y = px, py
+                    for px, py, conf in peaks:
+                        if (
+                            self.min_temporal_motion > 0.0
+                            and _patch_temporal_motion_p90(sub_frames, i, px, py)
+                            < self.min_temporal_motion
+                        ):
+                            continue
+
+                        score = conf
+                        in_body = bool(frame_boxes) and _point_in_player_body_boxes(
+                            px, py, frame_boxes
+                        )
+                        if in_body:
+                            near_open_air_pred = (
+                                pred_x is not None
+                                and dt_prev <= 2
+                                and not self._last_vis_in_body
+                                and float(np.hypot(px - pred_x, py - pred_y)) <= 55.0
+                            )
+                            if conf < 0.52 and not near_open_air_pred:
+                                continue
+                            score -= 0.22
+
+                        if pred_x is not None:
+                            pred_dist = float(np.hypot(px - pred_x, py - pred_y))
+                            if self._consecutive_smooth >= 2 and pred_dist <= 75.0:
+                                score += 0.25
+                            elif pred_dist <= 140.0:
+                                score += 0.15
+                            if (
+                                self._consecutive_smooth >= 2
+                                and dt_prev <= 2
+                                and pred_dist > 120.0
+                                and not _point_near_any_player_reach(px, py, frame_boxes)
+                            ):
+                                score -= 0.18
+
+                        if score > best_score:
+                            best_score = score
+                            best_conf = conf
+                            best_x, best_y = px, py
+                            best_in_body = in_body
 
                 visible = best_x is not None and best_y is not None
                 if visible:
-                    self._last_vis_xy = (float(best_x), float(best_y))  # type: ignore[arg-type]
+                    assert best_x is not None and best_y is not None
+                    if pred_x is not None and dt_prev <= 3 and float(np.hypot(best_x - pred_x, best_y - pred_y)) <= 75.0:
+                        self._consecutive_smooth += 1
+                    else:
+                        self._consecutive_smooth = 1
+                    if self._last_vis_xy is not None and 1 <= dt_prev <= 3:
+                        step = float(
+                            np.hypot(best_x - self._last_vis_xy[0], best_y - self._last_vis_xy[1])
+                        )
+                        if step <= 165.0 * dt_prev:
+                            self._last_vis_vel = (
+                                (best_x - self._last_vis_xy[0]) / dt_prev,
+                                (best_y - self._last_vis_xy[1]) / dt_prev,
+                            )
+                        else:
+                            self._last_vis_vel = None
+                    else:
+                        self._last_vis_vel = None
+                    self._last_vis_xy = (float(best_x), float(best_y))
                     self._last_vis_frame = f_idx
+                    self._last_vis_in_body = best_in_body
 
                 results.append(
                     ShuttlePoint(

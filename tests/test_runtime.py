@@ -11,10 +11,15 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from typer.testing import CliRunner
+
+from goodminton import cli
+from goodminton.core.types import MatchAnalysis
 from goodminton.players.detector import YoloPosePlayerDetector
 from goodminton.shuttle.tracker import _select_onnx_providers
 from goodminton.viz import renderer
 from tests.test_calibration import make_synthetic_rear_camera_cal
+from tests.test_heatmap import _make_sample_analysis
 
 
 def test_select_onnx_providers_priority_and_overrides() -> None:
@@ -122,3 +127,36 @@ def test_colab_notebook_is_valid_nbformat_and_python() -> None:
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         ast.parse(src, filename=f"colab_analyze_cell_{idx + 1}.py")
+
+
+def test_render_cli_updates_names_and_generates_heatmap(tmp_path: Path, monkeypatch) -> None:
+    analysis = _make_sample_analysis()
+    json_path = tmp_path / "match_analysis.json"
+    json_path.write_text(analysis.model_dump_json(), encoding="utf-8")
+    video_path = tmp_path / "game.mp4"
+    video_path.write_bytes(b"fake")
+
+    recorded: dict = {}
+
+    def _fake_render_annotated_video(vpath, out_mp4, an, **kwargs):
+        recorded["kwargs"] = kwargs
+        recorded["out_mp4"] = Path(out_mp4)
+        Path(out_mp4).write_bytes(b"mp4")
+        return Path(out_mp4)
+
+    monkeypatch.setattr(cli, "render_annotated_video", _fake_render_annotated_video)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli.app,
+        ["render", str(video_path), str(json_path), "--far1", "Vu", "--far2", "Tien"],
+    )
+    assert res.exit_code == 0, res.output
+
+    updated = MatchAnalysis.model_validate_json(json_path.read_text(encoding="utf-8"))
+    assert updated.player_names["Far-1"] == "Vu"
+    assert updated.player_names["Far-2"] == "Tien"
+    assert (tmp_path / "heatmap.png").exists()
+    assert (tmp_path / "annotated.mp4").exists()
+    assert recorded["kwargs"]["player_names"]["Far-1"] == "Vu"
+    assert recorded["kwargs"]["player_names"]["Far-2"] == "Tien"

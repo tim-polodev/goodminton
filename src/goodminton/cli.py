@@ -15,8 +15,11 @@ from goodminton.calibration.geometry import draw_court_overlay
 from goodminton.core.config import PipelineConfig
 from goodminton.core.types import MatchAnalysis
 from goodminton.pipeline import run_analysis
+from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
+from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.video.reader import extract_clip, extract_median_frame, probe_video
 from goodminton.viz.heatmap import render_player_heatmap
+from goodminton.viz.renderer import render_annotated_video
 from goodminton.web.app import create_calibration_app
 
 app = typer.Typer(help="Goodminton — AI badminton match video analyzer.")
@@ -104,8 +107,8 @@ def analyze(
     ),
     near1: str = typer.Option("Long", "--near1", help="Display name for Near-1 player."),
     near2: str = typer.Option("Tung", "--near2", help="Display name for Near-2 player."),
-    far1: str = typer.Option("Tien", "--far1", help="Display name for Far-1 player."),
-    far2: str = typer.Option("Vu", "--far2", help="Display name for Far-2 player."),
+    far1: str = typer.Option("Vu", "--far1", help="Display name for Far-1 player."),
+    far2: str = typer.Option("Tien", "--far2", help="Display name for Far-2 player."),
     enable_scoring: bool = typer.Option(
         False,
         "--enable-scoring/--disable-scoring",
@@ -155,6 +158,106 @@ def analyze(
             f"Analysis complete: frames={len(analysis.frame_players)}, "
             f"players={cfg.player_names}, outputs={output_dir}"
         )
+
+
+@app.command("render")
+def render_cmd(
+    video: Path = typer.Argument(..., help="Input video path."),
+    analysis_json: Path = typer.Argument(..., help="Existing match_analysis.json path."),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output MP4 path (default: <json_dir>/annotated.mp4).",
+    ),
+    start: float = typer.Option(0.0, "--start", help="Optional start offset (s)."),
+    duration: Optional[float] = typer.Option(None, "--duration", help="Optional duration (s)."),
+    encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
+    court_alpha: float = typer.Option(
+        0.18,
+        "--court-alpha",
+        min=0.0,
+        max=1.0,
+        help="Opacity of court and net overlay lines (0.0 hides them, 1.0 is opaque).",
+    ),
+    near1: Optional[str] = typer.Option(None, "--near1", help="Override Near-1 display name."),
+    near2: Optional[str] = typer.Option(None, "--near2", help="Override Near-2 display name."),
+    far1: Optional[str] = typer.Option(None, "--far1", help="Override Far-1 display name."),
+    far2: Optional[str] = typer.Option(None, "--far2", help="Override Far-2 display name."),
+    show_score_hud: bool = typer.Option(
+        False,
+        "--show-score-hud/--hide-score-hud",
+        help="Show top score HUD banner during rendering.",
+    ),
+    heatmap: bool = typer.Option(
+        True,
+        "--heatmap/--no-heatmap",
+        help="Also regenerate heatmap.png alongside annotated.mp4.",
+    ),
+    reclean_shuttle: bool = typer.Option(
+        False,
+        "--reclean-shuttle",
+        help="Re-run upgraded shuttle false-positive filtering using saved player boxes before rendering.",
+    ),
+    update_json: bool = typer.Option(
+        True,
+        "--update-json/--no-update-json",
+        help="Save updated player_names (or recleaned shuttle track) back to match_analysis.json.",
+    ),
+) -> None:
+    """Re-render annotated.mp4 (and heatmap.png) from an existing match_analysis.json without re-tracking."""
+    analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
+    names = dict(analysis.player_names) or dict(PipelineConfig().player_names)
+    for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
+        if val is not None:
+            names[key] = val
+
+    changed = False
+    if reclean_shuttle:
+        before_vis = sum(1 for p in analysis.shuttle_track if p.visible)
+        cleaned = clean_shuttle_track(
+            analysis.shuttle_track,
+            frame_players=analysis.frame_players,
+        )
+        analysis.shuttle_track = reconstruct_shuttle_3d_track(
+            cleaned,
+            analysis.frame_players,
+            analysis.calibration,
+        )
+        after_vis = sum(1 for p in analysis.shuttle_track if p.visible)
+        with_3d = sum(1 for p in analysis.shuttle_track if p.visible and p.court_xy is not None)
+        typer.echo(
+            f"Recleaned shuttle track: {before_vis} -> {after_vis} visible frames "
+            f"(removed {before_vis - after_vis} false positives, 3D minimap coverage {with_3d}/{after_vis})"
+        )
+        changed = True
+
+    if names != analysis.player_names:
+        analysis.player_names = names
+        changed = True
+
+    if update_json and changed:
+        analysis_json.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
+    out_mp4 = output or (analysis_json.parent / "annotated.mp4")
+    if heatmap:
+        h_out = out_mp4.parent / "heatmap.png"
+        render_player_heatmap(analysis, h_out, player_names=names)
+        typer.echo(f"Saved heatmap -> {h_out}")
+
+    out_path = render_annotated_video(
+        video,
+        out_mp4,
+        analysis,
+        start_s=start,
+        duration_s=duration,
+        video_encoder=encoder,
+        show_score_hud=show_score_hud,
+        player_names=names,
+        court_overlay_alpha=court_alpha,
+        verbose=True,
+    )
+    typer.echo(f"Saved annotated video -> {out_path}")
 
 
 @app.command("heatmap")

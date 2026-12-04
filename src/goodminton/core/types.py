@@ -67,7 +67,7 @@ class FramePlayers(BaseModel):
 
 
 class ShuttlePoint(BaseModel):
-    """Single frame shuttlecock detection in pixel coordinates."""
+    """Single frame shuttlecock detection in pixel coordinates and optional 3D court coords."""
 
     frame_idx: int
     timestamp_s: float
@@ -76,6 +76,8 @@ class ShuttlePoint(BaseModel):
     confidence: float = 0.0
     visible: bool = False
     interpolated: bool = False
+    court_xy: tuple[float, float] | None = None
+    height_m: float | None = None
 
 
 class AudioHit(BaseModel):

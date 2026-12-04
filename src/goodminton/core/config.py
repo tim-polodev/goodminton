@@ -55,15 +55,15 @@ class PipelineConfig(BaseModel):
         default_factory=lambda: {
             "Near-1": "Long",
             "Near-2": "Tung",
-            "Far-1": "Tien",
-            "Far-2": "Vu",
+            "Far-1": "Vu",
+            "Far-2": "Tien",
         }
     )
 
     # Shuttle tracking (TrackNetV3 ONNX)
     shuttle_backend: Literal["tracknetv3", "motion"] = "tracknetv3"
     tracknet_preprocess: Literal["native_16x9", "two_band", "letterbox"] = "native_16x9"
-    tracknet_conf_threshold: float = 0.35
+    tracknet_conf_threshold: float = 0.42
     tracknet_batch_stride: int = 8
 
     # Video rendering

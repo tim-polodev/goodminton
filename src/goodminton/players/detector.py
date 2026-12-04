@@ -300,6 +300,7 @@ class YoloPosePlayerDetector:
         far_crops = [f[fy0:fy1, fx0:fx1] for f in frames_bgr]
         bsz = len(frames_bgr)
 
+        pred_extra = {"half": True} if self.use_half else {}
         res_court_list = det_model.predict(
             court_crops,
             batch=bsz,
@@ -308,8 +309,8 @@ class YoloPosePlayerDetector:
             iou=0.50,
             imgsz=self.imgsz,
             device=self.device,
-            half=self.use_half,
             verbose=False,
+            **pred_extra,
         )
         res_far_list = det_model.predict(
             far_crops,
@@ -319,8 +320,8 @@ class YoloPosePlayerDetector:
             iou=0.62,
             imgsz=self.far_imgsz,
             device=self.device,
-            half=self.use_half,
             verbose=False,
+            **pred_extra,
         )
         res_pose_list = None
         if self.enable_pose and pose_model is not None:
@@ -332,8 +333,8 @@ class YoloPosePlayerDetector:
                 iou=0.55,
                 imgsz=640,
                 device=self.device,
-                half=self.use_half,
                 verbose=False,
+                **pred_extra,
             )
 
         out: list[list[PlayerDetection]] = []
