@@ -23,7 +23,7 @@ flowchart TD
     M --> ST
 
     PD --> TR["DoublesSlotTracker (Online Hungarian Re-ID + Hold)"]
-    TR --> RF["refine_player_tracks (Viterbi Swap Fix + Gap Interp + Hampel/Savgol)"]
+    TR --> RF["refine_player_tracks (Viterbi Swap Fix + Gap Interp + Kinematic IRLS)"]
     ST --> SC["clean_shuttle_track (Static/Spike/Orphan Filter + Short-Gap Interp)"]
 
     RF --> HF["detect_hits (Shuttle Reversal + Wrist/BBox Proximity + Audio Match)"]
@@ -80,11 +80,11 @@ Player tracking splits into **two-scale court-guided detection** (`detector.py`)
 
 ### 3.2 Shoe-Sole Projection & Occlusion Handling (`src/goodminton/players/slot_tracker.py`)
 - **Why shoe soles (`bbox y2`), not pose ankles**: Pose ankles sit ~14 px above shoe soles on far players (~`+0.96 m` depth shift) and toggle near the confidence threshold frame-to-frame. `_project_detection_court_xy` projects bottom-center `(x_mid, y2)` directly onto `Z = 0.0` (while retaining `keypoints_xyc` for `_estimate_wrist_height`), eliminating ankle-toggle depth jumps.
-- **4-Case Bottom-Occlusion Classification (`_classify_bottom_occlusion` & `_has_foreground_bottom_overlap`)**:
-  - Computes expected pixel height `h_exp = _expected_person_height_px(cal, cx, cy, height_m=1.70)`.
-  - Detects **image-edge truncation** (`border <= 4 px` and `det_h < 0.72 * h_exp`), **same-side foreground occlusion**, **cross-net occlusion** (`Near` player `det_w` much wider blocking a `Far` player's legs across the net), and **bent-over foreground overlap** (`inter_x / det_w >= 0.38`, `fy1 - 6 <= y2 <= fy2 - 8`, `bh < 0.82 * slot.bbox_size_ema[1]`).
-  - When behind a **same-side** player: prefers hip midpoint projected at `Z = 0.95 m` or foreground-scaled `y2_est = min(fg_y2 - 4, y1 + 0.86 * fg_h)`.
-  - When **cross-net** or **edge occluded**: estimates `y2_slot = max(by2, by1 + slot.bbox_size_ema[1])` instead of projecting raised torso bottoms onto `Z = 0`, and damps `Y` updates (`0.25 * xy_est[1] + 0.75 * slot.xy[1]`, clamped to `±0.45 m`) while freezing `bbox_size_ema` and appearance histograms.
+- **Per-Slot Height Calibration (`height_m_ema`)**: Unoccluded high-confidence detections (`conf >= 0.55`, no foreground overlap) estimate each player's physical height in meters via `pixel_to_height_at_xy`, smoothed into `slot.height_m_ema` (`[1.40, 1.95] m`, default `1.70 m`).
+- **Distinguishing True Leg Occlusion from Bending / Unoccluded Overlap**:
+  - `_classify_bottom_occlusion` handles uninitialized / raw detections by comparing height strictly against the perspective-expected height `h_exp(cal, cx, cy)` for cross-net overlaps (`det_h < 0.72 * h_exp`) and waist/torso truncations for same-side overlaps (`det_h < 0.74 * h_exp` or `det_h < 0.56 * fg_h and y2 <= fy1 + 0.62 * fg_h`), avoiding false triggers simply because a foreground Near player is taller in pixels.
+  - For initialized slots, `_is_slot_bottom_occluded` triggers only when feet are clipped by a frame border (`bh < 0.76 * h_exp_slot`) OR when a closer box overlaps the bottom edge **and** the bottom edge jumps upward (`y2 < y2_pred - 6.0 px`) with shortened height (`bh < 0.84 * h_exp_slot`). When a player merely bends down (`y1` drops while `y2` stays on the floor near `y2_pred`) or stands unoccluded behind someone, foot projection remains active.
+  - Instead of extrapolating `y1 + bbox_size_ema[1]` from stale pixel heights, leg-occluded initialized matches project horizontal `X` at `(x_mid, y2_pred)`, hold `Y` at `slot.xy[1]`, record the slot in `depth_unreliable` for offline smoothing, and freeze `bbox_size_ema`, `height_m_ema`, and appearance histograms.
 
 ### 3.3 60-D Chromatic + Achromatic Appearance Re-ID
 - `extract_appearance_descriptor`: Masks green court/curtain pixels (`H ∈ [35, 98]`, `S ≥ 35`) across two torso crops—**upper jersey** (`y ∈ [0.14, 0.48] bh`, `x ∈ [0.08, 0.92] bw`) and **lower shorts** (`y ∈ [0.48, 0.78] bh`, `x ∈ [0.15, 0.85] bw`). Each zone encodes a **30-D normalized histogram**:
@@ -102,15 +102,20 @@ Player tracking splits into **two-scale court-guided detection** (`detector.py`)
 
 ```mermaid
 flowchart LR
-    RAW["Online FramePlayers + Clean Crop Hists"] --> VDP["verify_and_fix_team_swaps (2-State Viterbi DP)"]
+    RAW["Online FramePlayers + Crop Hists + depth_unreliable"] --> VDP["verify_and_fix_team_swaps (2-State Viterbi DP)"]
     VDP --> GAP["interpolate_player_gaps (<= 90 Frames Linear Bridge)"]
-    GAP --> HMP["Hampel Rolling Median (win=7, 0.28m / 18px)"]
-    HMP --> SG["Savitzky-Golay Zero-Phase (xy win=9, bbox win=5) + Central-Diff Speed"]
+    GAP --> KIN["_kinematic_smooth_2d (Anisotropic Jacobian + IRLS Spline + 6.0 m/s Ceiling)"]
+    KIN --> BOX["Hampel + Savgol(5) BBox Smooth + Central-Diff Speed"]
 ```
 
-1. **Global Swap Repair (`verify_and_fix_team_swaps`)**: Marks ambiguity frames (either slot occluded/missing, `bbox IoU >= 0.05`, court distance `< 0.9 m`, or 1-frame jump `> 0.75 m`), groups clean runs (`>= 2` frames), and runs a 2-state Viterbi DP (`state 0 = normal`, `state 1 = swapped`) over global appearance evidence + endpoint physical continuity (`switch_penalty = 0.8`). Transition gaps at state flips (`<= 90` frames) are flagged occluded for smooth bridging.
+1. **Global Swap Repair (`verify_and_fix_team_swaps`)**: Marks ambiguity frames (either slot occluded/missing, `bbox IoU >= 0.05`, `court_dist < 0.9 m` with vertical foot gap `< 22 px`, or 1-frame jump `> 0.75 m`), groups clean runs (`>= 2` frames), and runs a 2-state Viterbi DP (`state 0 = normal`, `state 1 = swapped`) over global appearance evidence + endpoint physical continuity (`switch_penalty = 0.8`), propagating any state swaps into `depth_unreliable`. Transition gaps at state flips (`<= 90` frames) are flagged occluded for smooth bridging.
 2. **Bidirectional Gap Interpolation (`interpolate_player_gaps`)**: Linearly interpolates `court_xy` and `bbox_xyxy` between real detections separated by `1..max_gap_frames` (`90`).
-3. **Lookahead Despiking & Smoothing (`smooth_player_trajectories`)**: Runs a `7`-frame rolling-median Hampel filter (`court_xy`: `max(0.28 m, 3.0 * 1.4826 * MAD)`, `bbox`: `max(18 px, 3.5 * 1.4826 * MAD)`), applies zero-phase `savgol_filter` (`polyorder=2`, window `9` for `court_xy`, window `5` for `bbox_xyxy`), clamps to court+runoff bounds, and recomputes `speed_mps` by central differences (`k = ±2` frames, clamped to `11.0 m/s`, `0.0` for stationary holds).
+3. **Perspective-Calibrated IRLS Kinematic Smoother (`smooth_player_trajectories` / `_kinematic_smooth_2d`)**:
+   - Computes per-frame anisotropic measurement sigmas `(sx, sy)` from finite-difference camera ray derivatives `(sigma_px * |dX/du|, sigma_px * |dY/dv|)` (`sx ∈ [0.035, 0.35] m`, `sy ∈ [0.045, 0.70] m`, with `sigma_px = 3.5`).
+   - Downweights unreliable observations: interior `is_occluded` gaps (`0.0`, boundary holds `0.02`), `depth_unreliable` leg-occlusion frames (`qy *= 0.02`, `qx *= 0.7`), low-confidence frames (`conf < 0.55`), and rolling-median upward `y2` leg-cut spikes (`bh < 0.80 * med_h` and `y2 < med_y2 - 7 px`).
+   - Solves a banded sparse MAP system minimizing weighted data residuals + acceleration energy `||D2 x||^2 / sigma_acc^2` (`sigma_acc = 6.5 m/s^2`) across 6 IRLS iterations (3 Huber + 3 Cauchy) to flatten multi-frame Far-court depth yo-yos while preserving genuine sprints with zero phase lag.
+   - Applies an adaptive coupled 2D velocity ceiling (`max_speed_mps = 6.0 m/s`) via iterative gradient penalties so reconstructed human speeds cannot spike unrealistically.
+   - Smooths `bbox_xyxy` via a `7`-frame Hampel (`18 px`) + `5`-frame `savgol_filter` pass, clamps court coordinates to runoff bounds, and recomputes `speed_mps` by 5-frame central differences (clamped to `max_speed_mps`, `0.0` for stationary holds).
 
 ---
 
@@ -153,7 +158,9 @@ flowchart LR
 | Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size |
 | Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `1.4` / `2.0` | On-court inclusion margin beyond lines (m) |
 | Slot Tracker | `player_max_occlusion_frames` | `90` | Max gap (frames) for offline interpolation |
-| Slot Tracker | `player_hampel_window` / `player_smooth_window` | `7` / `9` | Outlier despiking & zero-phase smoothing |
+| Slot Tracker | `player_max_speed_mps` | `6.0` | Human velocity ceiling in kinematic smoother |
+| Slot Tracker | `player_kinematic_sigma_px` / `player_kinematic_sigma_acc` | `3.5` / `6.5` | Pixel uncertainty (px) & accel prior (`m/s^2`) |
+| Slot Tracker | `player_hampel_window` / `player_smooth_window` | `7` / `9` | BBox despiking & config smoothing window |
 | Shuttle Tracker | `tracknet_preprocess` | `native_16x9` | Portrait-safe 3-band crop mode |
 | Shuttle Tracker | `tracknet_conf_threshold` | `0.35` | Heatmap peak confidence threshold |
 | Physics & FSM | `shuttle_terminal_velocity_mps` | `6.7` | Badminton shuttle aerodynamic terminal speed |

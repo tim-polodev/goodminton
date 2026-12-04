@@ -13,6 +13,8 @@ from goodminton.players.slot_tracker import (
     extract_appearance_descriptor,
     interpolate_player_gaps,
     refine_player_tracks,
+    smooth_player_trajectories,
+    verify_and_fix_team_swaps,
 )
 from tests.test_calibration import make_synthetic_rear_camera_cal
 
@@ -316,4 +318,285 @@ def test_filter_far_roi_dets_drops_crop_edge_truncated_near_players() -> None:
     )
     assert len(kept) == 1
     assert kept[0].track_id == 101
+
+
+def test_unoccluded_overlap_and_bending_do_not_trigger_false_depth_yanks() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker()
+
+    # Initialize Far-1 (front at Y=8.7), Far-2 (back at Y=11.8), Near-1 (front at Y=2.5)
+    for fi in range(6):
+        n1 = _make_person(cal, 0, 2.2, 2.5, conf=0.92)
+        f1 = _make_person(cal, 1, 3.05, 8.7, conf=0.90)
+        f2 = _make_person(cal, 2, 3.05, 11.8, conf=0.90)
+        tracker.update([n1, f1, f2], None, cal, fi / 30.0)
+
+    # Case A: Near-1 walks right in front of unoccluded Far-2 (feet still on ground at Y=11.8)
+    n1_front = _make_person(cal, 0, 3.05, 2.5, conf=0.92)
+    f1_side = _make_person(cal, 1, 4.3, 8.7, conf=0.90)
+    f2_unocc = _make_person(cal, 2, 3.05, 11.8, conf=0.90)
+    res_a = tracker.update([n1_front, f1_side, f2_unocc], None, cal, 6 / 30.0)
+    f2_a = next(p for p in res_a if p.slot_label == "Far-2")
+    assert abs(f2_a.court_xy[1] - 11.8) < 0.15
+
+    # Case B: Unoccluded Far-2 stands 3m behind closer Far-1 with identical X (y2 stays on floor)
+    n1_away = _make_person(cal, 0, 1.5, 2.5, conf=0.92)
+    f1_front = _make_person(cal, 1, 3.05, 8.7, conf=0.90)
+    res_b = tracker.update([n1_away, f1_front, f2_unocc], None, cal, 7 / 30.0)
+    f2_b = next(p for p in res_b if p.slot_label == "Far-2")
+    assert abs(f2_b.court_xy[1] - 11.8) < 0.15
+
+    # Case C: Far-2 bends down (top y1 drops to Z=1.05m while feet y2 stay at Y=11.8) behind Near-1
+    head_bent = project_3d_to_pixel(cal, np.array([[3.05, 11.8, 1.05]]))[0]
+    bx1, _, bx2, by2 = f2_unocc.bbox_xyxy
+    f2_bent = RawPersonDetection(
+        track_id=2,
+        bbox_xyxy=(bx1, float(head_bent[1]), bx2, by2),
+        confidence=0.85,
+        keypoints_xyc=[],
+    )
+    res_c = tracker.update([n1_front, f1_side, f2_bent], None, cal, 8 / 30.0)
+    f2_c = next(p for p in res_c if p.slot_label == "Far-2")
+    assert abs(f2_c.court_xy[1] - 11.8) < 0.15
+
+
+def test_kinematic_smoother_flattens_far_yoyo_and_preserves_near_sprint() -> None:
+    from goodminton.core.types import PlayerDetection
+
+    cal = make_synthetic_rear_camera_cal()
+    frame_seq: list[FramePlayers] = []
+    depth_unrel: list[set[str]] = []
+
+    n_frames = 90
+    near_gt_ys: list[float] = []
+    for fi in range(n_frames):
+        t = fi / 30.0
+        # Far-1 stationary around (3.2, 11.0), except 15-frame 3m upward leg-occlusion yoyo
+        fy_true = 11.0
+        f_unrel = False
+        if 35 <= fi <= 49:
+            fy_meas = fy_true + 3.0 * float(np.sin(np.pi * (fi - 34) / 16.0))
+            det_f = _make_person(cal, 3, 3.2, fy_meas, conf=0.45)
+            # Simulate upward leg-occlusion cut on bbox height
+            bx1, by1, bx2, by2 = det_f.bbox_xyxy
+            det_f = RawPersonDetection(
+                track_id=3,
+                bbox_xyxy=(bx1, by1, bx2, by1 + 0.65 * (by2 - by1)),
+                confidence=0.45,
+                keypoints_xyc=[],
+            )
+            f_unrel = True
+        else:
+            fy_meas = fy_true
+            det_f = _make_person(cal, 3, 3.2, fy_meas, conf=0.90)
+
+        # Near-1 genuine sprint from Y=3.0m (fi<=25) to Y=5.5m (fi>=55)
+        if fi <= 25:
+            ny_true = 3.0
+        elif fi >= 55:
+            ny_true = 5.5
+        else:
+            s = (fi - 25) / 30.0
+            # Smoothstep ease-in-out
+            ny_true = 3.0 + 2.5 * (3 * s * s - 2 * s * s * s)
+        near_gt_ys.append(ny_true)
+        det_n = _make_person(cal, 1, 2.2, ny_true, conf=0.92)
+
+        pf = PlayerDetection(
+            track_id=3,
+            team="far",
+            slot_label="Far-1",
+            bbox_xyxy=det_f.bbox_xyxy,
+            confidence=det_f.confidence,
+            court_xy=(3.2, round(fy_meas, 3)),
+            is_occluded=False,
+        )
+        pn = PlayerDetection(
+            track_id=1,
+            team="near",
+            slot_label="Near-1",
+            bbox_xyxy=det_n.bbox_xyxy,
+            confidence=det_n.confidence,
+            court_xy=(2.2, round(ny_true, 3)),
+            is_occluded=False,
+        )
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=[pn, pf]))
+        depth_unrel.append({"Far-1"} if f_unrel else set())
+
+    smoothed = smooth_player_trajectories(
+        frame_seq,
+        calibration=cal,
+        frame_depth_unreliable=depth_unrel,
+        max_speed_mps=6.0,
+        kinematic_sigma_px=3.5,
+        kinematic_sigma_acc=6.5,
+    )
+
+    f_ys = np.array([next(p for p in fp.players if p.slot_label == "Far-1").court_xy[1] for fp in smoothed])
+    f_xs = np.array([next(p for p in fp.players if p.slot_label == "Far-1").court_xy[0] for fp in smoothed])
+    n_ys = np.array([next(p for p in fp.players if p.slot_label == "Near-1").court_xy[1] for fp in smoothed])
+    n_xs = np.array([next(p for p in fp.players if p.slot_label == "Near-1").court_xy[0] for fp in smoothed])
+
+    dt = 1.0 / 30.0
+    f_spd = np.hypot(np.diff(f_xs), np.diff(f_ys)) / dt
+    n_spd = np.hypot(np.diff(n_xs), np.diff(n_ys)) / dt
+
+    assert float(np.max(f_spd)) <= 6.2
+    assert float(np.max(n_spd)) <= 6.2
+    # 3m Far-court leg-occlusion yo-yo must be flattened to < 0.6m from true Y=11.0
+    assert float(np.max(np.abs(f_ys[35:50] - 11.0))) < 0.60
+    # Genuine Near-court sprint must be preserved within < 0.35m
+    assert float(np.max(np.abs(n_ys - np.array(near_gt_ys)))) < 0.35
+
+
+def test_viterbi_repairs_brief_front_back_swap_with_vertical_pixel_separation() -> None:
+    from goodminton.core.types import PlayerDetection
+
+    cal = make_synthetic_rear_camera_cal()
+    frame_seq: list[FramePlayers] = []
+    hist_seq: list[dict[str, np.ndarray]] = []
+    team_anchors: dict[str, np.ndarray] = {}
+
+    for fi in range(30):
+        t = fi / 30.0
+        # Real A at front (2.4, 8.7), Real B at (3.2, 11.6) visually (y2 sep >= 22px, iou == 0),
+        # while reported court_xy for B sits at (3.1, 9.2) so court_dist = 0.86m (< 0.9m!).
+        det_a = _make_person(cal, 3, 2.4, 8.7, conf=0.90)
+        det_b_img = _make_person(cal, 4, 3.2, 11.6, conf=0.90)
+        assert abs(det_a.bbox_xyxy[3] - det_b_img.bbox_xyxy[3]) >= 22.0
+
+        frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
+        _paint_person(frame, det_a.bbox_xyxy, (25, 25, 200), (20, 20, 20))
+        _paint_person(frame, det_b_img.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+        ha = extract_appearance_descriptor(frame, det_a.bbox_xyxy)
+        hb = extract_appearance_descriptor(frame, det_b_img.bbox_xyxy)
+        assert ha is not None and hb is not None
+        if fi == 0:
+            team_anchors["Far-1"] = ha
+            team_anchors["Far-2"] = hb
+
+        # Occluded crossing frame at fi=11 followed by swapped labels on fi=12..29
+        swapped = fi >= 12
+        label_a, id_a = ("Far-2", 4) if swapped else ("Far-1", 3)
+        label_b, id_b = ("Far-1", 3) if swapped else ("Far-2", 4)
+
+        pa = PlayerDetection(
+            track_id=id_a,
+            team="far",
+            slot_label=label_a,
+            bbox_xyxy=det_a.bbox_xyxy,
+            confidence=0.9,
+            court_xy=(2.4, 8.7),
+            is_occluded=(fi == 11),
+        )
+        pb = PlayerDetection(
+            track_id=id_b,
+            team="far",
+            slot_label=label_b,
+            bbox_xyxy=det_b_img.bbox_xyxy,
+            confidence=0.9,
+            court_xy=(3.1, 9.2),
+            is_occluded=(fi == 11),
+        )
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=[pa, pb]))
+        hist_seq.append({label_a: ha, label_b: hb})
+
+    fixed = verify_and_fix_team_swaps(
+        frame_seq, frame_hists=hist_seq, team_anchors=team_anchors, max_gap_frames=30
+    )
+    for fi in range(12, 30):
+        by_slot = {p.slot_label: p for p in fixed[fi].players}
+        assert abs(by_slot["Far-1"].court_xy[1] - 8.7) < 0.05
+        assert abs(by_slot["Far-2"].court_xy[1] - 9.2) < 0.05
+
+
+def test_gradual_leg_occlusion_behind_teammate_does_not_drift_outside_court() -> None:
+    from goodminton.core.types import FramePlayers
+
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker(max_occlusion_frames=140)
+
+    # Phase 1: Clean separation for 10 frames (Far-1 at (3.6, 8.7), Far-2 at (4.1, 10.8))
+    frame_seq: list[FramePlayers] = []
+    depth_unrel: list[set[str]] = []
+    far2_base = _make_person(cal, 2, 3.2, 10.8, conf=0.88)
+    bx1, by1, bx2, by2_full = far2_base.bbox_xyxy
+    bh_full = by2_full - by1
+
+    for fi in range(10):
+        t = fi / 30.0
+        f1 = _make_person(cal, 1, 3.6, 8.7, conf=0.90)
+        f2 = _make_person(cal, 2, 4.1 - 0.09 * fi, 10.8, conf=0.88)
+        pl = tracker.update([f1, f2], None, cal, t)
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=pl))
+        depth_unrel.append(tracker.get_frame_depth_unreliable()[-1])
+
+    # Phase 2: Far-1 steps in front at X=3.2 and gradually eats Far-2's legs 3.5px/frame down to 42px head-only box
+    for k in range(20):
+        fi = 10 + k
+        t = fi / 30.0
+        f1 = _make_person(cal, 1, 3.2, 8.7 + 0.08 * k, conf=0.90)
+        y2_cut = max(by1 + 42.0, by2_full - 3.5 * (k + 1))
+        f2_cut = RawPersonDetection(
+            track_id=2,
+            bbox_xyxy=(bx1, by1, bx2, y2_cut),
+            confidence=0.60 if y2_cut > by1 + 55.0 else 0.35,
+            keypoints_xyc=[],
+        )
+        pl = tracker.update([f1, f2_cut], None, cal, t)
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=pl))
+        depth_unrel.append(tracker.get_frame_depth_unreliable()[-1])
+
+    # Phase 3: 110-frame full occlusion hold (only Far-1 detected)
+    for k in range(110):
+        fi = 30 + k
+        t = fi / 30.0
+        f1 = _make_person(cal, 1, 3.2, 10.3, conf=0.90)
+        pl = tracker.update([f1], None, cal, t)
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=pl))
+        depth_unrel.append(tracker.get_frame_depth_unreliable()[-1])
+
+    # Phase 4: Re-emergence at (2.8, 11.3) cleanly unoccluded for 10 frames
+    for k in range(10):
+        fi = 140 + k
+        t = fi / 30.0
+        f1 = _make_person(cal, 1, 3.4, 9.5, conf=0.90)
+        f2 = _make_person(cal, 2, 2.8, 11.3, conf=0.88)
+        pl = tracker.update([f1, f2], None, cal, t)
+        frame_seq.append(FramePlayers(frame_idx=fi, timestamp_s=t, players=pl))
+        depth_unrel.append(tracker.get_frame_depth_unreliable()[-1])
+
+    refined = refine_player_tracks(
+        frame_seq,
+        calibration=cal,
+        max_gap_frames=140,
+        frame_depth_unreliable=depth_unrel,
+    )
+    f2_ys = [next(p for p in fp.players if p.slot_label == "Far-2").court_xy[1] for fp in refined]
+    assert bh_full > 60.0
+    assert min(f2_ys) >= 10.2
+    assert max(f2_ys) <= 12.2
+
+
+def test_minimap_renders_custom_player_names() -> None:
+    from goodminton.core.types import PlayerDetection
+    from goodminton.viz.renderer import _display_name, _draw_minimap
+
+    names = {"Near-1": "Long", "Near-2": "Tung", "Far-1": "Tien", "Far-2": "Vu"}
+    assert _display_name("Near-1", names) == "Long"
+    assert _display_name("Far-2", names) == "Vu"
+    assert _display_name("Near-1", None) == "Near-1"
+
+    frame = np.zeros((1920, 1080, 3), dtype=np.uint8)
+    players = [
+        PlayerDetection(track_id=1, team="near", slot_label="Near-1", bbox_xyxy=(300, 1100, 400, 1300), confidence=0.9, court_xy=(2.0, 3.2)),
+        PlayerDetection(track_id=2, team="near", slot_label="Near-2", bbox_xyxy=(600, 1100, 700, 1300), confidence=0.9, court_xy=(4.2, 3.4)),
+        PlayerDetection(track_id=3, team="far", slot_label="Far-1", bbox_xyxy=(500, 960, 560, 1100), confidence=0.9, court_xy=(3.1, 8.7)),
+        PlayerDetection(track_id=4, team="far", slot_label="Far-2", bbox_xyxy=(510, 960, 555, 1060), confidence=0.5, court_xy=(3.1, 11.2), is_occluded=True),
+    ]
+    before = frame.copy()
+    _draw_minimap(frame, players, active_shot=None, player_names=names, top_y=24)
+    assert not np.array_equal(frame, before)
+
+
 

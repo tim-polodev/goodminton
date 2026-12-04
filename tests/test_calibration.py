@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from goodminton.calibration.court_model import COURT_KEYPOINTS_3D
 from goodminton.calibration.geometry import (
+    draw_court_overlay,
     pixel_to_court_xy,
     project_3d_to_pixel,
     solve_calibration,
@@ -117,3 +118,18 @@ def test_calibration_web_ui_endpoints(tmp_path) -> None:
     r_save = client.post("/api/save", json={"keypoints_2d": kps})
     assert r_save.status_code == 200
     assert out_json.exists()
+
+
+def test_draw_court_overlay_alpha_blending() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    base = np.full((1920, 1080, 3), 20, dtype=np.uint8)
+
+    hidden = draw_court_overlay(base, cal, draw_labels=False, alpha=0.0, line_thickness=1)
+    assert np.array_equal(hidden, base)
+
+    subtle = draw_court_overlay(base, cal, draw_labels=False, alpha=0.18, line_thickness=1)
+    opaque = draw_court_overlay(base, cal, draw_labels=False, alpha=1.0, line_thickness=1)
+    diff_subtle = float(np.abs(subtle.astype(np.int32) - base.astype(np.int32)).mean())
+    diff_opaque = float(np.abs(opaque.astype(np.int32) - base.astype(np.int32)).mean())
+    assert 0.0 < diff_subtle < diff_opaque
+

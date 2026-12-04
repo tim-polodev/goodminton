@@ -47,6 +47,17 @@ class PipelineConfig(BaseModel):
     player_max_occlusion_frames: int = 90
     player_smooth_window: int = 9
     player_hampel_window: int = 7
+    player_max_speed_mps: float = 6.0
+    player_kinematic_sigma_px: float = 3.5
+    player_kinematic_sigma_acc: float = 6.5
+    player_names: dict[str, str] = Field(
+        default_factory=lambda: {
+            "Near-1": "Long",
+            "Near-2": "Tung",
+            "Far-1": "Tien",
+            "Far-2": "Vu",
+        }
+    )
 
     # Shuttle tracking (TrackNetV3 ONNX)
     shuttle_backend: Literal["tracknetv3", "motion"] = "tracknetv3"
@@ -56,6 +67,7 @@ class PipelineConfig(BaseModel):
 
     # Video rendering
     video_encoder: Literal["auto", "videotoolbox", "libx264"] = "auto"
+    court_overlay_alpha: float = 0.18
 
     # Audio hit detection
     audio_sample_rate: int = 48000
@@ -70,6 +82,7 @@ class PipelineConfig(BaseModel):
     shuttle_terminal_velocity_mps: float = 6.7
 
     # Rally FSM & scoring
+    enable_scoring: bool = False
     rally_min_duration_s: float = 1.2
     rally_min_hits: int = 2
     rally_gap_end_s: float = 2.2

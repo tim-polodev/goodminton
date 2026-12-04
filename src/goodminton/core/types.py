@@ -173,3 +173,4 @@ class MatchAnalysis(BaseModel):
     audio_hits: list[AudioHit] = Field(default_factory=list)
     shuttle_track: list[ShuttlePoint] = Field(default_factory=list)
     frame_players: list[FramePlayers] = Field(default_factory=list)
+    player_names: dict[str, str] = Field(default_factory=dict)

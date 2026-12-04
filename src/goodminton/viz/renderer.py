@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from collections import deque
 from pathlib import Path
 
@@ -13,9 +14,10 @@ from goodminton.calibration.court_model import (
     COURT_LENGTH_M,
     COURT_LINES_3D,
     COURT_WIDTH_M,
+    NET_LINES_3D,
     NET_Y_M,
 )
-from goodminton.calibration.geometry import draw_court_overlay
+from goodminton.calibration.geometry import _sample_line_polyline, draw_court_overlay
 from goodminton.core.types import MatchAnalysis, PlayerDetection, ShotMetrics
 from goodminton.video.reader import VideoReader
 
@@ -32,6 +34,12 @@ def _slot_color(p: PlayerDetection) -> tuple[int, int, int]:
     if p.slot_label in _SLOT_COLORS:
         return _SLOT_COLORS[p.slot_label]
     return (255, 210, 40) if p.team == "near" else (80, 120, 255)
+
+
+def _display_name(slot_label: str, player_names: dict[str, str] | None) -> str:
+    if player_names:
+        return player_names.get(slot_label, slot_label)
+    return slot_label
 
 
 def _draw_dashed_rect(
@@ -68,13 +76,15 @@ def _draw_minimap(
     frame: np.ndarray,
     players: list[PlayerDetection],
     active_shot: ShotMetrics | None,
+    player_names: dict[str, str] | None = None,
+    top_y: int = 24,
 ) -> None:
     h, w = frame.shape[:2]
     map_w = max(140, int(w * 0.19))
     map_h = int(map_w * (COURT_LENGTH_M / COURT_WIDTH_M))
     pad = 16
     x0 = w - map_w - pad
-    y0 = 96
+    y0 = top_y
 
     if x0 < 0 or y0 + map_h > h:
         return
@@ -94,20 +104,78 @@ def _draw_minimap(
     # Net line
     cv2.line(frame, to_px(0.0, NET_Y_M), to_px(COURT_WIDTH_M, NET_Y_M), (56, 189, 248), 2, cv2.LINE_AA)
 
+    placed_boxes: list[tuple[int, int, int, int]] = []
+    dot_positions: list[tuple[int, int]] = []
     for p in players:
-        px, py = to_px(p.court_xy[0], p.court_xy[1])
+        raw_px, raw_py = to_px(p.court_xy[0], p.court_xy[1])
+        px = int(np.clip(raw_px, x0 - 4, x0 + map_w + 4))
+        py = int(np.clip(raw_py, y0 - 4, y0 + map_h + 4))
         color = _slot_color(p)
         if p.is_occluded:
-            cv2.circle(frame, (px, py), 6, color, 2, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), 5, color, 2, cv2.LINE_AA)
         else:
-            cv2.circle(frame, (px, py), 6, color, -1, cv2.LINE_AA)
-            cv2.circle(frame, (px, py), 6, (255, 255, 255), 1, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), 5, color, -1, cv2.LINE_AA)
+            cv2.circle(frame, (px, py), 5, (255, 255, 255), 1, cv2.LINE_AA)
+        dot_positions.append((px, py))
+
+    # Draw player names with collision avoidance inside the minimap bounds
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.42
+    for p, (px, py) in zip(players, dot_positions):
+        name = _display_name(p.slot_label, player_names)
+        (tw, th), baseline = cv2.getTextSize(name, font, font_scale, 1)
+        color = _slot_color(p)
+
+        # Candidate anchor (baseline_x, baseline_y): below, above, right, left
+        candidates = [
+            (px - tw // 2, py + 7 + th),
+            (px - tw // 2, py - 8),
+            (px + 8, py + th // 2),
+            (px - 8 - tw, py + th // 2),
+        ]
+        min_x = x0 + 2
+        max_x = max(min_x, x0 + map_w - tw - 2)
+        min_y = y0 + th + 2
+        max_y = max(min_y, y0 + map_h - baseline - 2)
+
+        chosen: tuple[int, int, tuple[int, int, int, int]] | None = None
+        for cx_cand, cy_cand in candidates:
+            tx = int(np.clip(cx_cand, min_x, max_x))
+            ty = int(np.clip(cy_cand, min_y, max_y))
+            box = (tx - 2, ty - th - 2, tx + tw + 2, ty + baseline + 2)
+            overlaps = any(
+                not (box[2] <= pb[0] or box[0] >= pb[2] or box[3] <= pb[1] or box[1] >= pb[3])
+                for pb in placed_boxes
+            )
+            if not overlaps:
+                chosen = (tx, ty, box)
+                break
+        if chosen is None:
+            tx = int(np.clip(candidates[0][0], min_x, max_x))
+            ty = int(np.clip(candidates[0][1], min_y, max_y))
+            chosen = (tx, ty, (tx - 2, ty - th - 2, tx + tw + 2, ty + baseline + 2))
+
+        tx, ty, box = chosen
+        placed_boxes.append(box)
+        cv2.putText(frame, name, (tx, ty), font, font_scale, (10, 15, 20), 2, cv2.LINE_AA)
+        cv2.putText(frame, name, (tx, ty), font, font_scale, color, 1, cv2.LINE_AA)
 
     if active_shot and active_shot.start_pos_3d and active_shot.landing_xy:
         s_pt = to_px(active_shot.start_pos_3d[0], active_shot.start_pos_3d[1])
         e_pt = to_px(active_shot.landing_xy[0], active_shot.landing_xy[1])
         cv2.line(frame, s_pt, e_pt, (0, 255, 255), 2, cv2.LINE_AA)
         cv2.circle(frame, e_pt, 4, (0, 255, 255), -1)
+
+
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}h{m:02d}m{s:02d}s"
 
 
 def _select_video_encoder_args(preferred: str = "auto") -> list[str]:
@@ -134,14 +202,20 @@ def render_annotated_video(
     start_s: float = 0.0,
     duration_s: float | None = None,
     video_encoder: str = "auto",
+    show_score_hud: bool = False,
+    player_names: dict[str, str] | None = None,
+    court_overlay_alpha: float = 0.18,
+    verbose: bool = True,
 ) -> Path:
-    """Render annotated MP4 with court wireframe, players, shuttle tail, HUD, and mini-map."""
+    """Render annotated MP4 with subtle court lines, player boxes, shuttle tail, and mini-map."""
     out_path = Path(output_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    names = player_names if player_names is not None else analysis.player_names
     meta = analysis.video
     w, h = meta.width, meta.height
     fps = meta.fps if meta.fps > 0 else 30.0
+    total_frames = max(1, len(analysis.frame_players))
 
     players_by_frame = {fp.frame_idx: fp.players for fp in analysis.frame_players}
     shuttle_by_frame = {sp.frame_idx: sp for sp in analysis.shuttle_track}
@@ -161,8 +235,25 @@ def render_annotated_video(
         cmd.extend(["-i", str(video_path), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-shortest"])
     else:
         cmd.extend(["-map", "0:v:0"])
-    cmd.extend(_select_video_encoder_args(video_encoder))
+    enc_args = _select_video_encoder_args(video_encoder)
+    enc_name = enc_args[1] if len(enc_args) > 1 else video_encoder
+    cmd.extend(enc_args)
     cmd.append(str(out_path))
+
+    court_polys = [
+        _sample_line_polyline(analysis.calibration, p0, p1, steps=24).astype(np.int32)
+        for p0, p1 in COURT_LINES_3D
+    ]
+    net_polys = [
+        _sample_line_polyline(analysis.calibration, p0, p1, steps=16).astype(np.int32)
+        for p0, p1 in NET_LINES_3D
+    ]
+
+    if verbose:
+        print(
+            f"[Render] Encoding {out_path} (encoder={enc_name}, ~{total_frames} frames)...",
+            flush=True,
+        )
 
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
@@ -170,30 +261,59 @@ def render_annotated_video(
     trail: deque[tuple[int, int]] = deque(maxlen=12)
     last_shuttle_fidx = -999
     last_shuttle_px: tuple[int, int] | None = None
+    render_t0 = time.perf_counter()
+    last_log = render_t0
+    rendered_frames = 0
 
     try:
         with VideoReader(video_path, start_s=start_s, duration_s=duration_s, metadata=meta) as reader:
             for f_idx, ts, frame in reader:
-                canvas = draw_court_overlay(frame, analysis.calibration, draw_labels=False)
+                canvas = draw_court_overlay(
+                    frame,
+                    analysis.calibration,
+                    draw_labels=False,
+                    alpha=court_overlay_alpha,
+                    line_thickness=1,
+                    court_polys=court_polys,
+                    net_polys=net_polys,
+                )
                 players = players_by_frame.get(f_idx, [])
+
+                if players:
+                    box_layer = canvas.copy()
+                    for p in players:
+                        x1, y1, x2, y2 = [int(round(v)) for v in p.bbox_xyxy]
+                        color = _slot_color(p)
+                        if p.is_occluded:
+                            _draw_dashed_rect(box_layer, (x1, y1), (x2, y2), color, thickness=1, dash=8)
+                        else:
+                            cv2.rectangle(box_layer, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+                    cv2.addWeighted(box_layer, 0.32, canvas, 0.68, 0, canvas)
 
                 for p in players:
                     x1, y1, x2, y2 = [int(round(v)) for v in p.bbox_xyxy]
                     color = _slot_color(p)
-                    if p.is_occluded:
-                        _draw_dashed_rect(canvas, (x1, y1), (x2, y2), color, thickness=1, dash=9)
-                        label = f"{p.slot_label} (hold)"
-                    else:
-                        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
-                        label = f"{p.slot_label} {p.speed_mps:.1f}m/s"
+                    name = _display_name(p.slot_label, names)
+                    label = f"{name} (hold)" if p.is_occluded else f"{name} {p.speed_mps:.1f}m/s"
+                    pos = (x1, max(20, y1 - 6))
                     cv2.putText(
                         canvas,
                         label,
-                        (x1, max(22, y1 - 8)),
+                        pos,
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        0.55,
-                        color,
+                        0.48,
+                        (12, 16, 20),
                         2,
+                        cv2.LINE_AA,
+                    )
+                    cv2.putText(
+                        canvas,
+                        label,
+                        pos,
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        color,
+                        1,
                         cv2.LINE_AA,
                     )
 
@@ -215,71 +335,99 @@ def render_annotated_video(
                 elif (f_idx - last_shuttle_fidx) > 4:
                     trail.clear()
 
-                # Determine current rally, score, and active/latest shot speed
-                current_rally = None
-                completed_rallies = 0
-                near_sc, far_sc = 0, 0
-                for r in analysis.rallies:
-                    if r.start_s <= ts <= r.end_s:
-                        current_rally = r
-                    if ts >= r.end_s:
-                        completed_rallies += 1
-                        pt = points_by_rally.get(r.rally_idx)
-                        if pt is not None:
-                            near_sc, far_sc = pt.near_score, pt.far_score
-
                 active_shot: ShotMetrics | None = None
-                for s in all_shots:
-                    if s.start_s <= ts <= s.end_s:
-                        active_shot = s
-                        break
-                    if s.end_s <= ts:
-                        active_shot = s
+                if show_score_hud:
+                    # Determine current rally, score, and active/latest shot speed
+                    current_rally = None
+                    completed_rallies = 0
+                    near_sc, far_sc = 0, 0
+                    for r in analysis.rallies:
+                        if r.start_s <= ts <= r.end_s:
+                            current_rally = r
+                        if ts >= r.end_s:
+                            completed_rallies += 1
+                            pt = points_by_rally.get(r.rally_idx)
+                            if pt is not None:
+                                near_sc, far_sc = pt.near_score, pt.far_score
 
-                # Top HUD bar
-                hud = canvas.copy()
-                cv2.rectangle(hud, (12, 12), (w - 12, 80), (15, 22, 28), -1)
-                cv2.addWeighted(hud, 0.75, canvas, 0.25, 0, canvas)
+                    for s in all_shots:
+                        if s.start_s <= ts <= s.end_s:
+                            active_shot = s
+                            break
+                        if s.end_s <= ts:
+                            active_shot = s
 
-                rally_num = (current_rally.rally_idx + 1) if current_rally else completed_rallies
-                spd_txt = (
-                    f"{active_shot.launch_speed_kmh:.0f} km/h"
-                    if active_shot and active_shot.launch_speed_kmh is not None
-                    else "—"
-                )
-                peak_txt = (
-                    f"{analysis.peak_shuttle_speed_kmh:.0f} km/h"
-                    if analysis.peak_shuttle_speed_kmh is not None
-                    else "—"
-                )
-                cv2.putText(
+                    # Top HUD bar
+                    hud = canvas.copy()
+                    cv2.rectangle(hud, (12, 12), (w - 12, 80), (15, 22, 28), -1)
+                    cv2.addWeighted(hud, 0.75, canvas, 0.25, 0, canvas)
+
+                    rally_num = (current_rally.rally_idx + 1) if current_rally else completed_rallies
+                    spd_txt = (
+                        f"{active_shot.launch_speed_kmh:.0f} km/h"
+                        if active_shot and active_shot.launch_speed_kmh is not None
+                        else "—"
+                    )
+                    peak_txt = (
+                        f"{analysis.peak_shuttle_speed_kmh:.0f} km/h"
+                        if analysis.peak_shuttle_speed_kmh is not None
+                        else "—"
+                    )
+                    cv2.putText(
+                        canvas,
+                        f"SCORE  Near {near_sc} - {far_sc} Far   |   Rallies: {rally_num}/{analysis.rally_count}",
+                        (28, 42),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.72,
+                        (240, 248, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    cv2.putText(
+                        canvas,
+                        f"Shot Speed: {spd_txt}   |   Peak: {peak_txt}",
+                        (28, 68),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.58,
+                        (56, 230, 170),
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+                _draw_minimap(
                     canvas,
-                    f"SCORE  Near {near_sc} - {far_sc} Far   |   Rallies: {rally_num}/{analysis.rally_count}",
-                    (28, 42),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.72,
-                    (240, 248, 255),
-                    2,
-                    cv2.LINE_AA,
+                    players,
+                    active_shot,
+                    player_names=names,
+                    top_y=96 if show_score_hud else 24,
                 )
-                cv2.putText(
-                    canvas,
-                    f"Shot Speed: {spd_txt}   |   Peak: {peak_txt}",
-                    (28, 68),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.58,
-                    (56, 230, 170),
-                    2,
-                    cv2.LINE_AA,
-                )
-
-                _draw_minimap(canvas, players, active_shot)
                 proc.stdin.write(canvas.tobytes())
+                rendered_frames += 1
+                now = time.perf_counter()
+                if verbose and (now - last_log) >= 5.0:
+                    elapsed = max(1e-3, now - render_t0)
+                    enc_fps = rendered_frames / elapsed
+                    pct = min(100.0, 100.0 * rendered_frames / total_frames)
+                    eta = max(0.0, (total_frames - rendered_frames) / max(1e-3, enc_fps))
+                    print(
+                        f"  [Render] {rendered_frames}/{total_frames} frames ({pct:.1f}%) | "
+                        f"{enc_fps:.1f} fps | elapsed {_fmt_duration(elapsed)} | ETA {_fmt_duration(eta)}",
+                        flush=True,
+                    )
+                    last_log = now
     finally:
         proc.stdin.close()
         stderr_bytes = proc.stderr.read() if proc.stderr else b""
         rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"ffmpeg rendering failed (exit {rc}): {stderr_bytes.decode(errors='ignore')}")
+
+    if verbose:
+        elapsed = max(1e-3, time.perf_counter() - render_t0)
+        print(
+            f"  [Render] Done: {rendered_frames} frames in {_fmt_duration(elapsed)} "
+            f"({rendered_frames / elapsed:.1f} fps) -> {out_path}",
+            flush=True,
+        )
 
     return out_path

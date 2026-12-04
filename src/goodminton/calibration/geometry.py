@@ -231,16 +231,61 @@ def get_projected_wireframe(cal: CalibrationData) -> dict[str, list[list[list[fl
 
 
 def draw_court_overlay(
-    frame_bgr: np.ndarray, cal: CalibrationData, draw_labels: bool = True
+    frame_bgr: np.ndarray,
+    cal: CalibrationData,
+    draw_labels: bool = True,
+    alpha: float = 1.0,
+    line_thickness: int = 2,
+    court_polys: list[np.ndarray] | None = None,
+    net_polys: list[np.ndarray] | None = None,
 ) -> np.ndarray:
     """Draw projected BWF court lines, net wireframe, and optional keypoints onto a frame."""
+    alpha_clamped = float(np.clip(alpha, 0.0, 1.0))
+    if alpha_clamped <= 0.0 and not draw_labels:
+        return frame_bgr.copy()
+
     out = frame_bgr.copy()
-    for p0, p1 in COURT_LINES_3D:
-        pts = _sample_line_polyline(cal, p0, p1, steps=24).astype(np.int32)
-        cv2.polylines(out, [pts], isClosed=False, color=(0, 255, 128), thickness=2, lineType=cv2.LINE_AA)
-    for p0, p1 in NET_LINES_3D:
-        pts = _sample_line_polyline(cal, p0, p1, steps=16).astype(np.int32)
-        cv2.polylines(out, [pts], isClosed=False, color=(255, 220, 0), thickness=2, lineType=cv2.LINE_AA)
+    if alpha_clamped > 0.0:
+        c_polys = (
+            court_polys
+            if court_polys is not None
+            else [
+                _sample_line_polyline(cal, p0, p1, steps=24).astype(np.int32)
+                for p0, p1 in COURT_LINES_3D
+            ]
+        )
+        n_polys = (
+            net_polys
+            if net_polys is not None
+            else [
+                _sample_line_polyline(cal, p0, p1, steps=16).astype(np.int32)
+                for p0, p1 in NET_LINES_3D
+            ]
+        )
+        layer = frame_bgr.copy()
+        for pts in c_polys:
+            cv2.polylines(
+                layer,
+                [pts],
+                isClosed=False,
+                color=(0, 255, 128),
+                thickness=line_thickness,
+                lineType=cv2.LINE_AA,
+            )
+        for pts in n_polys:
+            cv2.polylines(
+                layer,
+                [pts],
+                isClosed=False,
+                color=(255, 220, 0),
+                thickness=line_thickness,
+                lineType=cv2.LINE_AA,
+            )
+        if alpha_clamped < 1.0:
+            cv2.addWeighted(layer, alpha_clamped, frame_bgr, 1.0 - alpha_clamped, 0, out)
+        else:
+            out = layer
+
     if draw_labels:
         for name, (u, v) in cal.keypoints_2d.items():
             cv2.circle(out, (int(round(u)), int(round(v))), 5, (0, 140, 255), -1, cv2.LINE_AA)

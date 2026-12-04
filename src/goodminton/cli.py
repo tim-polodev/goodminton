@@ -87,14 +87,38 @@ def analyze(
     shuttle_backend: Literal["tracknetv3", "motion"] = typer.Option("tracknetv3", "--shuttle-backend"),
     preprocess: Literal["native_16x9", "two_band", "letterbox"] = typer.Option("native_16x9", "--preprocess"),
     encoder: Literal["auto", "videotoolbox", "libx264"] = typer.Option("auto", "--encoder"),
+    court_alpha: float = typer.Option(
+        0.18,
+        "--court-alpha",
+        min=0.0,
+        max=1.0,
+        help="Opacity of court and net overlay lines (0.0 hides them, 1.0 is opaque).",
+    ),
     device: Literal["auto", "mps", "cuda", "cpu"] = typer.Option("auto", "--device"),
+    near1: str = typer.Option("Long", "--near1", help="Display name for Near-1 player."),
+    near2: str = typer.Option("Tung", "--near2", help="Display name for Near-2 player."),
+    far1: str = typer.Option("Tien", "--far1", help="Display name for Far-1 player."),
+    far2: str = typer.Option("Vu", "--far2", help="Display name for Far-2 player."),
+    enable_scoring: bool = typer.Option(
+        False,
+        "--enable-scoring/--disable-scoring",
+        help="Enable rally segmentation and score HUD (disabled by default).",
+    ),
 ) -> None:
-    """Run full badminton analysis (players, shuttle speed, rallies, points)."""
+    """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
     cfg = PipelineConfig(
         device=device,
         shuttle_backend=shuttle_backend,
         tracknet_preprocess=preprocess,
         video_encoder=encoder,
+        court_overlay_alpha=court_alpha,
+        enable_scoring=enable_scoring,
+        player_names={
+            "Near-1": near1,
+            "Near-2": near2,
+            "Far-1": far1,
+            "Far-2": far2,
+        },
     )
     analysis = run_analysis(
         video_path=video,
@@ -105,12 +129,18 @@ def analyze(
         duration_s=duration,
         render_video=render_video,
     )
-    typer.echo(
-        f"Analysis complete: rallies={analysis.rally_count}, "
-        f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
-        f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, "
-        f"outputs={output_dir}"
-    )
+    if enable_scoring:
+        typer.echo(
+            f"Analysis complete: rallies={analysis.rally_count}, "
+            f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
+            f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, "
+            f"outputs={output_dir}"
+        )
+    else:
+        typer.echo(
+            f"Analysis complete: frames={len(analysis.frame_players)}, "
+            f"players={cfg.player_names}, outputs={output_dir}"
+        )
 
 
 @app.command("eval")

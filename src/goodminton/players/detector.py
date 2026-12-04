@@ -139,6 +139,9 @@ class YoloPosePlayerDetector:
     def get_team_anchors(self) -> dict[str, np.ndarray]:
         return self.slot_tracker.get_team_anchors()
 
+    def get_frame_depth_unreliable(self) -> list[set[str]]:
+        return self.slot_tracker.get_frame_depth_unreliable()
+
     @staticmethod
     def _extract_det_list(
         result, ox: int, oy: int, id_offset: int

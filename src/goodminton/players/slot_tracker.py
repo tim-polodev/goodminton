@@ -8,6 +8,8 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.signal import savgol_filter
+from scipy.sparse import diags, eye
+from scipy.sparse.linalg import spsolve
 
 from goodminton.calibration.court_model import (
     COURT_LENGTH_M,
@@ -179,6 +181,7 @@ class _SlotState:
     vel: np.ndarray = field(default_factory=lambda: np.zeros(2, dtype=np.float64))
     bbox_xyxy: np.ndarray = field(default_factory=lambda: np.zeros(4, dtype=np.float64))
     bbox_size_ema: tuple[float, float] = (80.0, 180.0)
+    height_m_ema: float = 1.70
     speed_mps: float = 0.0
     last_seen_t: float = 0.0
     missed_frames: int = 0
@@ -186,6 +189,9 @@ class _SlotState:
     anchor_sum: np.ndarray | None = None
     anchor_count: int = 0
     ema_hist: np.ndarray | None = None
+    last_unoverlapped_xy: np.ndarray | None = None
+    last_unoverlapped_y2: float | None = None
+    last_unoverlapped_h: float | None = None
 
     def anchor_hist(self) -> np.ndarray | None:
         if self.anchor_sum is not None and self.anchor_count > 0:
@@ -216,11 +222,13 @@ class DoublesSlotTracker:
         self.max_occlusion_frames = max_occlusion_frames
         self._slots: dict[str, _SlotState] = {}
         self._frame_hists: list[dict[str, np.ndarray]] = []
+        self._frame_depth_unreliable: list[set[str]] = []
         self.reset()
 
     def reset(self) -> None:
         self._slots = {}
         self._frame_hists = []
+        self._frame_depth_unreliable = []
         for team, prefix in (("near", "Near"), ("far", "Far")):
             for i in range(self.max_per_side):
                 label = f"{prefix}-{i + 1}"
@@ -232,6 +240,9 @@ class DoublesSlotTracker:
 
     def get_frame_appearance_history(self) -> list[dict[str, np.ndarray]]:
         return list(self._frame_hists)
+
+    def get_frame_depth_unreliable(self) -> list[set[str]]:
+        return [set(s) for s in self._frame_depth_unreliable]
 
     def get_team_anchors(self) -> dict[str, np.ndarray]:
         anchors: dict[str, np.ndarray] = {}
@@ -293,13 +304,6 @@ class DoublesSlotTracker:
             if not (fy1 - 6.0 <= y2 <= fy2 - 8.0 and fg_h > 1.15 * det_h):
                 continue
 
-            truncated = (
-                (h_exp is not None and det_h < 0.76 * h_exp)
-                or det_h < 0.65 * fg_h
-            )
-            if not truncated:
-                continue
-
             fg_xy = pixel_to_court_xy(cal, 0.5 * (fx1 + fx2), fy2, z=0.0)
             is_cross_net = (
                 fg_xy is not None
@@ -307,6 +311,16 @@ class DoublesSlotTracker:
                 and (det_xy is None or det_xy[1] >= NET_Y_M)
                 and det_w < 0.55 * fg_w
             )
+            if is_cross_net:
+                truncated = h_exp is not None and det_h < 0.72 * h_exp
+            else:
+                truncated = (
+                    (h_exp is not None and det_h < 0.74 * h_exp)
+                    or (det_h < 0.56 * fg_h and y2 <= fy1 + 0.62 * fg_h)
+                )
+            if not truncated:
+                continue
+
             if is_cross_net:
                 has_cross_net_occluder = True
             elif fg_h > best_fg_h:
@@ -334,6 +348,70 @@ class DoublesSlotTracker:
             inter_x = max(0.0, min(x2, fx2) - max(x1, fx1))
             if inter_x / det_w >= 0.38 and fy1 - 6.0 <= y2 <= fy2 - 8.0:
                 return True
+        return False
+
+    @classmethod
+    def _is_slot_bottom_occluded(
+        cls,
+        det: RawPersonDetection,
+        slot: _SlotState,
+        xy_pred: np.ndarray,
+        all_dets: list[RawPersonDetection],
+        cal: CalibrationData,
+    ) -> bool:
+        """True if det's lower legs are genuinely truncated upward relative to slot's floor plane."""
+        x1, y1, x2, y2 = det.bbox_xyxy
+        bh = max(1.0, y2 - y1)
+        h_exp_slot = _expected_person_height_px(
+            cal, float(xy_pred[0]), float(xy_pred[1]), height_m=slot.height_m_ema
+        )
+        y2_pred = float(
+            project_3d_to_pixel(
+                cal, np.array([[float(xy_pred[0]), float(xy_pred[1]), 0.0]], dtype=np.float64)
+            )[0, 1]
+        )
+
+        # 1. Image-edge truncation
+        if (
+            (x1 <= 4.0 or x2 >= cal.image_width - 4.0 or y2 >= cal.image_height - 4.0)
+            and h_exp_slot is not None
+            and bh < 0.76 * h_exp_slot
+        ):
+            return True
+
+        # 2. Foreground bottom overlap evaluated against clean pre-overlap anchor (prevents gradual drift)
+        ref_y2 = (
+            max(y2_pred, slot.last_unoverlapped_y2)
+            if slot.last_unoverlapped_y2 is not None
+            else y2_pred
+        )
+        ref_xy = slot.last_unoverlapped_xy if slot.last_unoverlapped_xy is not None else xy_pred
+        h_exp_ref = _expected_person_height_px(
+            cal, float(ref_xy[0]), float(ref_xy[1]), height_m=slot.height_m_ema
+        )
+        ref_h = max(h_exp_ref or 0.0, slot.last_unoverlapped_h or 0.0)
+
+        if cls._has_foreground_bottom_overlap(det, all_dets):
+            if y2 < ref_y2 - 5.0 and ref_h > 0.0 and bh < 0.94 * ref_h:
+                return True
+            if h_exp_ref is not None and bh < 0.72 * h_exp_ref:
+                return True
+            raw_xy = pixel_to_court_xy(cal, 0.5 * (x1 + x2), y2, z=0.0)
+            if (
+                raw_xy is not None
+                and raw_xy[1] > COURT_LENGTH_M + 0.35
+                and (
+                    slot.last_unoverlapped_xy is None
+                    or float(slot.last_unoverlapped_xy[1]) < COURT_LENGTH_M
+                )
+            ):
+                return True
+
+        # 3. Clear same-side waist/torso truncation behind foreground partner
+        occ, same_side_fg = cls._classify_bottom_occlusion(det, all_dets, cal)
+        if occ and same_side_fg is not None and y2 < ref_y2 - 5.0:
+            return True
+
         return False
 
     @classmethod
@@ -505,10 +583,17 @@ class DoublesSlotTracker:
             team: TeamSide = "near" if cy < NET_Y_M else "far"
             hist = extract_appearance_descriptor(frame_bgr, det.bbox_xyxy)
             fg_bottom_overlap = self._has_foreground_bottom_overlap(det, raw_detections)
+            raw_xy_pt = pixel_to_court_xy(
+                calibration,
+                0.5 * (det.bbox_xyxy[0] + det.bbox_xyxy[2]),
+                det.bbox_xyxy[3],
+                z=0.0,
+            )
             side_cands[team].append(
                 {
                     "det": det,
                     "xy": np.array([cx, cy], dtype=np.float64),
+                    "raw_xy": np.array(raw_xy_pt, dtype=np.float64) if raw_xy_pt is not None else None,
                     "hist": hist,
                     "bottom_occluded": bottom_occluded,
                     "fg_bottom_overlap": fg_bottom_overlap,
@@ -517,6 +602,7 @@ class DoublesSlotTracker:
 
         out: list[PlayerDetection] = []
         frame_hist_rec: dict[str, np.ndarray] = {}
+        frame_depth_unreliable_rec: set[str] = set()
 
         for team, prefix in (("near", "Near"), ("far", "Far")):
             slots = [self._slots[f"{prefix}-{i + 1}"] for i in range(self.max_per_side)]
@@ -575,19 +661,31 @@ class DoublesSlotTracker:
                     for ci, c in enumerate(cands):
                         det_c: RawPersonDetection = c["det"]
                         bx1, by1, bx2, by2 = det_c.bbox_xyxy
-                        slot_bottom_occ = bool(
-                            c["bottom_occluded"]
-                            or (c["fg_bottom_overlap"] and (by2 - by1) < 0.82 * s.bbox_size_ema[1])
+                        slot_bottom_occ = self._is_slot_bottom_occluded(
+                            det_c, s, xy_pred, raw_detections, calibration
                         )
                         if slot_bottom_occ and s.missed_frames > 0 and det_c.confidence < 0.30:
                             continue
 
-                        xy_cand = c["xy"]
                         if slot_bottom_occ:
-                            y2_slot = max(by2, by1 + s.bbox_size_ema[1])
-                            xy_s = pixel_to_court_xy(calibration, 0.5 * (bx1 + bx2), y2_slot, z=0.0)
-                            if xy_s is not None:
-                                xy_cand = self._clamp_xy(np.array(xy_s, dtype=np.float64))
+                            y2_pred = float(
+                                project_3d_to_pixel(
+                                    calibration,
+                                    np.array([[float(xy_pred[0]), float(xy_pred[1]), 0.0]], dtype=np.float64),
+                                )[0, 1]
+                            )
+                            xy_s = pixel_to_court_xy(calibration, 0.5 * (bx1 + bx2), y2_pred, z=0.0)
+                            x_est = float(xy_s[0]) if xy_s is not None else float(c["xy"][0])
+                            xy_cand = self._clamp_xy(np.array([x_est, float(s.xy[1])], dtype=np.float64))
+                        else:
+                            raw_xy = c.get("raw_xy")
+                            if raw_xy is not None and (
+                                (team == "near" and raw_xy[1] < NET_Y_M + 0.3)
+                                or (team == "far" and raw_xy[1] >= NET_Y_M - 0.3)
+                            ):
+                                xy_cand = self._clamp_xy(raw_xy)
+                            else:
+                                xy_cand = c["xy"]
 
                         dist = float(np.linalg.norm(xy_cand - xy_pred))
                         d_app = appearance_distance(
@@ -630,29 +728,30 @@ class DoublesSlotTracker:
                     cand = cands[c_i]
                     det = cand["det"]
                     bx1, by1, bx2, by2 = det.bbox_xyxy
-                    slot_bottom_occ = bool(
-                        cand["bottom_occluded"]
-                        or (cand["fg_bottom_overlap"] and (by2 - by1) < 0.82 * slot.bbox_size_ema[1])
+                    xy_pred = preds[slot.slot_label][0]
+                    slot_bottom_occ = self._is_slot_bottom_occluded(
+                        det, slot, xy_pred, raw_detections, calibration
                     )
                     if slot_bottom_occ:
-                        y2_slot = max(by2, by1 + slot.bbox_size_ema[1])
-                        xy_s = pixel_to_court_xy(calibration, 0.5 * (bx1 + bx2), y2_slot, z=0.0)
-                        xy_est = (
-                            self._clamp_xy(np.array(xy_s, dtype=np.float64))
-                            if xy_s is not None
-                            else cand["xy"]
+                        y2_pred = float(
+                            project_3d_to_pixel(
+                                calibration,
+                                np.array([[float(xy_pred[0]), float(xy_pred[1]), 0.0]], dtype=np.float64),
+                            )[0, 1]
                         )
-                        # Dampen Y depth when feet are occluded so foreshortening cannot yank the player backward
-                        y_damped = float(
-                            np.clip(
-                                0.25 * xy_est[1] + 0.75 * slot.xy[1],
-                                slot.xy[1] - 0.45,
-                                slot.xy[1] + 0.45,
-                            )
-                        )
-                        xy_new = self._clamp_xy(np.array([xy_est[0], y_damped], dtype=np.float64))
+                        xy_s = pixel_to_court_xy(calibration, 0.5 * (bx1 + bx2), y2_pred, z=0.0)
+                        x_est = float(xy_s[0]) if xy_s is not None else float(cand["xy"][0])
+                        xy_new = self._clamp_xy(np.array([x_est, float(slot.xy[1])], dtype=np.float64))
+                        frame_depth_unreliable_rec.add(slot.slot_label)
                     else:
-                        xy_new = cand["xy"]
+                        raw_xy = cand.get("raw_xy")
+                        if raw_xy is not None and (
+                            (team == "near" and raw_xy[1] < NET_Y_M + 0.3)
+                            or (team == "far" and raw_xy[1] >= NET_Y_M - 0.3)
+                        ):
+                            xy_new = self._clamp_xy(raw_xy)
+                        else:
+                            xy_new = cand["xy"]
 
                     dt = timestamp_s - slot.last_seen_t
                     if 0.005 <= dt <= 1.0:
@@ -673,6 +772,22 @@ class DoublesSlotTracker:
                             0.8 * slot.bbox_size_ema[0] + 0.2 * bw,
                             0.8 * slot.bbox_size_ema[1] + 0.2 * bh,
                         )
+                        if det.confidence >= 0.55 and not cand["fg_bottom_overlap"]:
+                            h_m = pixel_to_height_at_xy(
+                                calibration,
+                                0.5 * (det.bbox_xyxy[0] + det.bbox_xyxy[2]),
+                                det.bbox_xyxy[1],
+                                float(xy_new[0]),
+                                float(xy_new[1]),
+                            )
+                            if h_m is not None and 1.25 <= h_m <= 2.15:
+                                slot.height_m_ema = float(
+                                    np.clip(0.90 * slot.height_m_ema + 0.10 * h_m, 1.40, 1.95)
+                                )
+                        if not cand["fg_bottom_overlap"]:
+                            slot.last_unoverlapped_xy = xy_new.copy()
+                            slot.last_unoverlapped_y2 = float(by2)
+                            slot.last_unoverlapped_h = float(by2 - by1)
                         teammate = next((o for o in slots if o is not slot), None)
                         updated = self._update_slot_appearance(
                             slot,
@@ -742,6 +857,24 @@ class DoublesSlotTracker:
                         float(det.bbox_xyxy[2] - det.bbox_xyxy[0]),
                         float(det.bbox_xyxy[3] - det.bbox_xyxy[1]),
                     )
+                    h_init = pixel_to_height_at_xy(
+                        calibration,
+                        0.5 * (det.bbox_xyxy[0] + det.bbox_xyxy[2]),
+                        det.bbox_xyxy[1],
+                        float(xy_new[0]),
+                        float(xy_new[1]),
+                    )
+                    slot.height_m_ema = (
+                        float(h_init)
+                        if (h_init is not None and 1.40 <= h_init <= 1.95)
+                        else 1.70
+                    )
+                    if cand["bottom_occluded"]:
+                        frame_depth_unreliable_rec.add(slot.slot_label)
+                    elif not cand["fg_bottom_overlap"]:
+                        slot.last_unoverlapped_xy = xy_new.copy()
+                        slot.last_unoverlapped_y2 = float(det.bbox_xyxy[3])
+                        slot.last_unoverlapped_h = float(det.bbox_xyxy[3] - det.bbox_xyxy[1])
                     slot.last_seen_t = timestamp_s
                     slot.missed_frames = 0
                     slot.speed_mps = 0.0
@@ -809,18 +942,25 @@ class DoublesSlotTracker:
                 )
 
         self._frame_hists.append(frame_hist_rec)
+        self._frame_depth_unreliable.append(frame_depth_unreliable_rec)
         return out
 
 
-def verify_and_fix_team_swaps(
+def _verify_and_fix_team_swaps_impl(
     frame_players: list[FramePlayers],
     frame_hists: list[dict[str, np.ndarray]] | None = None,
     team_anchors: dict[str, np.ndarray] | None = None,
     max_gap_frames: int = 90,
-) -> list[FramePlayers]:
-    """Use 2-state Viterbi DP over clean appearance segments to detect and repair teammate ID swaps."""
+    frame_depth_unreliable: list[set[str]] | None = None,
+) -> tuple[list[FramePlayers], list[set[str]] | None]:
+    """Internal Viterbi swap repair that also updates a copied depth-unreliable schedule."""
+    depth_unrel = (
+        [set(s) for s in frame_depth_unreliable]
+        if frame_depth_unreliable is not None
+        else None
+    )
     if not frame_players or not frame_hists or len(frame_hists) != len(frame_players):
-        return [fp.model_copy(deep=True) for fp in frame_players]
+        return [fp.model_copy(deep=True) for fp in frame_players], depth_unrel
 
     out = [fp.model_copy(deep=True) for fp in frame_players]
     n_frames = len(out)
@@ -861,7 +1001,10 @@ def verify_and_fix_team_swaps(
             if _bbox_iou(pa.bbox_xyxy, pb.bbox_xyxy) >= 0.05:
                 ambig[t] = True
                 continue
-            if float(np.hypot(pa.court_xy[0] - pb.court_xy[0], pa.court_xy[1] - pb.court_xy[1])) < 0.9:
+            if (
+                float(np.hypot(pa.court_xy[0] - pb.court_xy[0], pa.court_xy[1] - pb.court_xy[1])) < 0.9
+                and abs(pa.bbox_xyxy[3] - pb.bbox_xyxy[3]) < 22.0
+            ):
                 ambig[t] = True
                 continue
             if t > 0:
@@ -1000,13 +1143,40 @@ def verify_and_fix_team_swaps(
                 if pb is not None:
                     pb.slot_label = slot_a
                     pb.track_id = id_a
+                if depth_unrel is not None and t < len(depth_unrel):
+                    has_a = slot_a in depth_unrel[t]
+                    has_b = slot_b in depth_unrel[t]
+                    depth_unrel[t].discard(slot_a)
+                    depth_unrel[t].discard(slot_b)
+                    if has_a:
+                        depth_unrel[t].add(slot_b)
+                    if has_b:
+                        depth_unrel[t].add(slot_a)
             if mark_occluded[t]:
                 if pa is not None:
                     pa.is_occluded = True
                 if pb is not None:
                     pb.is_occluded = True
 
-    return out
+    return out, depth_unrel
+
+
+def verify_and_fix_team_swaps(
+    frame_players: list[FramePlayers],
+    frame_hists: list[dict[str, np.ndarray]] | None = None,
+    team_anchors: dict[str, np.ndarray] | None = None,
+    max_gap_frames: int = 90,
+    frame_depth_unreliable: list[set[str]] | None = None,
+) -> list[FramePlayers]:
+    """Use 2-state Viterbi DP over clean appearance segments to detect and repair teammate ID swaps."""
+    fixed, _ = _verify_and_fix_team_swaps_impl(
+        frame_players,
+        frame_hists=frame_hists,
+        team_anchors=team_anchors,
+        max_gap_frames=max_gap_frames,
+        frame_depth_unreliable=frame_depth_unreliable,
+    )
+    return fixed
 
 
 def interpolate_player_gaps(
@@ -1100,6 +1270,117 @@ def _savgol_1d(values: np.ndarray, window: int, polyorder: int = 2) -> np.ndarra
     return savgol_filter(values, window_length=w, polyorder=polyorder, mode="interp")
 
 
+def _kinematic_smooth_2d(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    boxes: np.ndarray,
+    confs: np.ndarray,
+    occs: np.ndarray,
+    depth_unreliable: np.ndarray,
+    calibration: CalibrationData | None,
+    ts: np.ndarray,
+    sigma_px: float = 3.5,
+    sigma_acc: float = 6.5,
+    max_speed_mps: float = 6.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Anisotropic perspective-calibrated IRLS kinematic spline smoother with velocity ceiling."""
+    n = len(xs)
+    if n < 3:
+        return xs.copy(), ys.copy()
+
+    non_occ = np.flatnonzero(~occs)
+    if len(non_occ) == 0:
+        return xs.copy(), ys.copy()
+    first_obs = int(non_occ[0])
+    last_obs = int(non_occ[-1])
+
+    dt_diffs = np.diff(ts) if len(ts) >= 2 else np.array([1.0 / 30.0])
+    dt = float(np.clip(np.median(dt_diffs), 1.0 / 120.0, 0.25))
+
+    sx = np.full(n, 0.06, dtype=np.float64)
+    sy = np.full(n, 0.18, dtype=np.float64)
+    if calibration is not None:
+        for i in range(n):
+            u = 0.5 * (boxes[i, 0] + boxes[i, 2])
+            v = boxes[i, 3]
+            p0 = pixel_to_court_xy(calibration, u, v, 0.0)
+            pu = pixel_to_court_xy(calibration, u + 1.0, v, 0.0)
+            pv = pixel_to_court_xy(calibration, u, v - 1.0, 0.0)
+            if p0 is not None and pu is not None:
+                sx[i] = float(np.clip(sigma_px * abs(pu[0] - p0[0]), 0.035, 0.35))
+            if p0 is not None and pv is not None:
+                sy[i] = float(np.clip(sigma_px * abs(pv[1] - p0[1]), 0.045, 0.70))
+
+    y2 = boxes[:, 3]
+    hs = np.maximum(1.0, boxes[:, 3] - boxes[:, 1])
+    qx = np.ones(n, dtype=np.float64)
+    qy = np.ones(n, dtype=np.float64)
+
+    for i in range(n):
+        if occs[i]:
+            # Interior occlusion gaps get zero weight; boundary holds keep tiny anchor to avoid drift
+            w_occ = 0.0 if first_obs < i < last_obs else 0.02
+            qx[i] = w_occ
+            qy[i] = w_occ
+            continue
+        if depth_unreliable[i]:
+            qx[i] *= 0.7
+            qy[i] *= 0.02
+        if confs[i] < 0.55:
+            sc = (max(0.05, float(confs[i])) / 0.55) ** 2
+            qx[i] *= max(0.25, sc)
+            qy[i] *= sc
+        lo = max(0, i - 12)
+        hi = min(n, i + 13)
+        med_h = float(np.median(hs[lo:hi]))
+        med_y2 = float(np.median(y2[lo:hi]))
+        if med_h > 20.0 and hs[i] < 0.80 * med_h and y2[i] < med_y2 - 7.0:
+            qy[i] *= 0.02
+
+    wx0 = qx / (sx ** 2)
+    wy0 = qy / (sy ** 2)
+
+    d2 = diags([1.0, -2.0, 1.0], [0, 1, 2], shape=(n - 2, n), format="csc") / (dt ** 2)
+    l_acc = (d2.T @ d2) / (sigma_acc ** 2)
+    d1 = diags([-1.0, 1.0], [0, 1], shape=(n - 1, n), format="csc") / dt
+    occ_edge = (occs[:-1] | occs[1:]).astype(np.float64)
+    w_tension = (2.5 ** 2) / (sigma_acc ** 2)
+    l_occ_tension = d1.T @ diags(occ_edge * w_tension, 0, format="csc") @ d1
+    reg = 1e-6 * eye(n, format="csc")
+
+    wx = wx0.copy()
+    wy = wy0.copy()
+    xh = xs.copy()
+    yh = ys.copy()
+
+    for it in range(6):
+        ax = diags(wx, 0, format="csc") + l_acc + l_occ_tension + reg
+        ay = diags(wy, 0, format="csc") + l_acc + l_occ_tension + reg
+        xh = spsolve(ax, wx * xs)
+        yh = spsolve(ay, wy * ys)
+        rx = np.abs(xh - xs) / sx
+        ry = np.abs(yh - ys) / sy
+        if it < 3:
+            wx = wx0 * np.minimum(1.0, 1.5 / np.maximum(1e-6, rx))
+            wy = wy0 * np.minimum(1.0, 1.5 / np.maximum(1e-6, ry))
+        else:
+            wx = wx0 / (1.0 + (rx / 1.8) ** 2)
+            wy = wy0 / (1.0 + (ry / 1.8) ** 2)
+
+    v_pen = np.zeros(n - 1, dtype=np.float64)
+    for _ in range(8):
+        spd = np.hypot(np.diff(xh) / dt, np.diff(yh) / dt)
+        excess = spd > max_speed_mps
+        if not np.any(excess):
+            break
+        v_pen = v_pen + 1.5 * np.where(excess, (spd / max_speed_mps) ** 2, 0.0)
+        l_vel = d1.T @ diags(v_pen, 0, format="csc") @ d1
+        xh = spsolve(diags(wx, 0, format="csc") + l_acc + l_occ_tension + l_vel + reg, wx * xs)
+        yh = spsolve(diags(wy, 0, format="csc") + l_acc + l_occ_tension + l_vel + reg, wy * ys)
+
+    return xh, yh
+
+
 def smooth_player_trajectories(
     frame_players: list[FramePlayers],
     calibration: CalibrationData | None = None,
@@ -1107,6 +1388,10 @@ def smooth_player_trajectories(
     runoff_y_m: float = 2.0,
     smooth_window: int = 9,
     hampel_window: int = 7,
+    frame_depth_unreliable: list[set[str]] | None = None,
+    max_speed_mps: float = 6.0,
+    kinematic_sigma_px: float = 3.5,
+    kinematic_sigma_acc: float = 6.5,
 ) -> list[FramePlayers]:
     """Despike and zero-phase smooth player court_xy, bbox_xyxy, and speeds per slot."""
     if not frame_players:
@@ -1140,10 +1425,34 @@ def smooth_player_trajectories(
             xs = np.array([p.court_xy[0] for _, p in run_objs], dtype=np.float64)
             ys = np.array([p.court_xy[1] for _, p in run_objs], dtype=np.float64)
             boxes = np.array([p.bbox_xyxy for _, p in run_objs], dtype=np.float64)
+            confs = np.array([p.confidence for _, p in run_objs], dtype=np.float64)
+            occs = np.array([p.is_occluded for _, p in run_objs], dtype=bool)
+            depth_unrel = np.array(
+                [
+                    bool(
+                        frame_depth_unreliable is not None
+                        and idx < len(frame_depth_unreliable)
+                        and slot_label in frame_depth_unreliable[idx]
+                    )
+                    for idx, _ in run_objs
+                ],
+                dtype=bool,
+            )
             ts = np.array([out[idx].timestamp_s for idx, _ in run_objs], dtype=np.float64)
 
-            xs = _savgol_1d(_hampel_1d(xs, hampel_window, 0.28, 3.0), smooth_window, polyorder=2)
-            ys = _savgol_1d(_hampel_1d(ys, hampel_window, 0.28, 3.0), smooth_window, polyorder=2)
+            xs, ys = _kinematic_smooth_2d(
+                xs,
+                ys,
+                boxes,
+                confs,
+                occs,
+                depth_unrel,
+                calibration,
+                ts,
+                sigma_px=kinematic_sigma_px,
+                sigma_acc=kinematic_sigma_acc,
+                max_speed_mps=max_speed_mps,
+            )
             xs = np.clip(xs, -runoff_x_m, COURT_WIDTH_M + runoff_x_m)
             ys = np.clip(ys, -runoff_y_m, COURT_LENGTH_M + runoff_y_m)
 
@@ -1179,7 +1488,7 @@ def smooth_player_trajectories(
                 if p.is_occluded and dist < 0.02:
                     p.speed_mps = 0.0
                 else:
-                    p.speed_mps = round(float(min(11.0, dist / dt)), 3)
+                    p.speed_mps = round(float(min(max_speed_mps, dist / dt)), 3)
 
     return out
 
@@ -1194,13 +1503,18 @@ def refine_player_tracks(
     runoff_y_m: float = 2.0,
     smooth_window: int = 9,
     hampel_window: int = 7,
+    frame_depth_unreliable: list[set[str]] | None = None,
+    max_speed_mps: float = 6.0,
+    kinematic_sigma_px: float = 3.5,
+    kinematic_sigma_acc: float = 6.5,
 ) -> list[FramePlayers]:
     """Repair teammate ID swaps globally, interpolate occlusion gaps, and smooth trajectories."""
-    fixed = verify_and_fix_team_swaps(
+    fixed, fixed_depth_unrel = _verify_and_fix_team_swaps_impl(
         frame_players,
         frame_hists=frame_hists,
         team_anchors=team_anchors,
         max_gap_frames=max_gap_frames,
+        frame_depth_unreliable=frame_depth_unreliable,
     )
     bridged = interpolate_player_gaps(fixed, max_gap_frames=max_gap_frames)
     return smooth_player_trajectories(
@@ -1210,4 +1524,8 @@ def refine_player_tracks(
         runoff_y_m=runoff_y_m,
         smooth_window=smooth_window,
         hampel_window=hampel_window,
+        frame_depth_unreliable=fixed_depth_unrel,
+        max_speed_mps=max_speed_mps,
+        kinematic_sigma_px=kinematic_sigma_px,
+        kinematic_sigma_acc=kinematic_sigma_acc,
     )

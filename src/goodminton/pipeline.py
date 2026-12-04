@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +10,7 @@ import numpy as np
 from goodminton.analytics.rally_fsm import segment_rallies
 from goodminton.analytics.scoring import NoOpScoreRefiner, score_rallies
 from goodminton.calibration.auto_detect import auto_detect_court
-from goodminton.core.config import PipelineConfig
+from goodminton.core.config import PipelineConfig, resolve_torch_device
 from goodminton.core.interfaces import PlayerDetectorBackend, ScoreRefinerBackend, ShuttleTrackerBackend
 from goodminton.core.types import CalibrationData, FramePlayers, MatchAnalysis
 from goodminton.physics.hits import detect_hits
@@ -23,6 +24,22 @@ from goodminton.viz.export import export_match_analysis
 from goodminton.viz.renderer import render_annotated_video
 
 
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}h{m:02d}m{s:02d}s"
+
+
+def _log(msg: str, verbose: bool) -> None:
+    if verbose:
+        print(msg, flush=True)
+
+
 def run_analysis(
     video_path: str | Path,
     calibration_path: str | Path | None = None,
@@ -34,31 +51,62 @@ def run_analysis(
     player_detector: PlayerDetectorBackend | None = None,
     shuttle_tracker: ShuttleTrackerBackend | None = None,
     score_refiner: ScoreRefinerBackend | None = None,
+    verbose: bool = True,
 ) -> MatchAnalysis:
     """Run the full badminton video analysis pipeline and export results."""
     cfg = config or PipelineConfig()
     vpath = Path(video_path)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    run_t0 = time.perf_counter()
 
     meta = probe_video(vpath)
+    fps = meta.fps if meta.fps > 0 else 30.0
+    if duration_s is not None:
+        total_frames = max(1, int(round(duration_s * fps)))
+    elif start_s > 0.0:
+        total_frames = max(1, int(round(max(0.0, meta.duration_s - start_s) * fps)))
+    else:
+        total_frames = max(1, meta.nb_frames or int(round(meta.duration_s * fps)))
+    _log(
+        f"[1/6] Probing video: {vpath.name} ({meta.width}x{meta.height} @ {fps:.2f} fps, "
+        f"{_fmt_duration(meta.duration_s)}, ~{total_frames} frames)",
+        verbose,
+    )
+
+    t0 = time.perf_counter()
+    _log("[2/6] Extracting median background (17 samples)...", verbose)
     median_bg = extract_median_frame(
         vpath, num_samples=17, start_s=start_s, duration_s=duration_s, metadata=meta
     )
+    _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
+    t0 = time.perf_counter()
     if calibration_path is not None and Path(calibration_path).exists():
         cal = CalibrationData.model_validate_json(Path(calibration_path).read_text(encoding="utf-8"))
+        _log(
+            f"[3/6] Court calibration: loaded {calibration_path} (RMS={cal.reprojection_error_px:.2f} px)",
+            verbose,
+        )
     else:
+        _log("[3/6] Court calibration: auto-detecting court lines...", verbose)
         _, cal, diag = auto_detect_court(median_bg)
         if cal is None:
             raise RuntimeError(
                 f"Auto court calibration failed ({diag}). Run `goodminton calibrate-ui {vpath}` first."
             )
         (out_dir / "calibration.json").write_text(cal.model_dump_json(indent=2), encoding="utf-8")
+        _log(
+            f"  auto-calibrated in {_fmt_duration(time.perf_counter() - t0)} "
+            f"(RMS={cal.reprojection_error_px:.2f} px) -> {out_dir / 'calibration.json'}",
+            verbose,
+        )
 
-    # 1. Audio hit onset detection
+    # 1. Audio hit onset detection (only needed when scoring/hits enabled)
     audio_hits = []
-    if meta.has_audio:
+    if cfg.enable_scoring and meta.has_audio:
+        t0 = time.perf_counter()
+        _log("[Audio] Extracting 48 kHz PCM & detecting acoustic hit onsets...", verbose)
         pcm = extract_audio_pcm(
             vpath, sr=cfg.audio_sample_rate, start_s=start_s, duration_s=duration_s
         )
@@ -71,6 +119,9 @@ def run_analysis(
             min_gap_s=cfg.audio_min_hit_gap_s,
             prominence_sigma=cfg.audio_peak_prominence,
         )
+        _log(f"  found {len(audio_hits)} audio onsets in {_fmt_duration(time.perf_counter() - t0)}", verbose)
+    elif not cfg.enable_scoring:
+        _log("[Audio] Skipped (scoring disabled)", verbose)
 
     # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
     p_det: PlayerDetectorBackend = player_detector or YoloPosePlayerDetector(
@@ -107,12 +158,21 @@ def run_analysis(
     frame_players: list[FramePlayers] = []
     raw_shuttle = []
     batch_size = max(8, (cfg.player_batch_size // 8) * 8)
+    eff_device = resolve_torch_device(cfg.device)
+    _log(
+        f"[4/6] Tracking players & shuttlecock (device={eff_device}, batch={batch_size}, "
+        f"~{total_frames} frames)...",
+        verbose,
+    )
+    track_t0 = time.perf_counter()
+    last_track_log = 0.0
 
     buf_frames: list[np.ndarray] = []
     buf_idx: list[int] = []
     buf_ts: list[float] = []
 
     def _flush_batch() -> None:
+        nonlocal last_track_log
         if not buf_frames:
             return
         if use_batch_players:
@@ -135,6 +195,20 @@ def run_analysis(
         buf_idx.clear()
         buf_ts.clear()
 
+        now = time.perf_counter()
+        done = len(frame_players)
+        if last_track_log == 0.0 or (now - last_track_log) >= 5.0:
+            elapsed = max(1e-3, now - track_t0)
+            proc_fps = done / elapsed
+            pct = min(100.0, 100.0 * done / total_frames)
+            eta = max(0.0, (total_frames - done) / max(1e-3, proc_fps))
+            _log(
+                f"  [Track] {done}/{total_frames} frames ({pct:.1f}%) | "
+                f"{proc_fps:.1f} fps | elapsed {_fmt_duration(elapsed)} | ETA {_fmt_duration(eta)}",
+                verbose,
+            )
+            last_track_log = now
+
     with VideoReader(vpath, start_s=start_s, duration_s=duration_s, metadata=meta) as reader:
         for f_idx, ts, frame in reader:
             buf_frames.append(frame)
@@ -144,6 +218,15 @@ def run_analysis(
                 _flush_batch()
         _flush_batch()
 
+    track_elapsed = max(1e-3, time.perf_counter() - track_t0)
+    _log(
+        f"  [Track] Done: {len(frame_players)} frames in {_fmt_duration(track_elapsed)} "
+        f"({len(frame_players) / track_elapsed:.1f} fps)",
+        verbose,
+    )
+
+    t0 = time.perf_counter()
+    _log("[5/6] Refining player tracks & cleaning shuttle trajectory...", verbose)
     frame_hists = (
         p_det.get_frame_appearance_history()
         if hasattr(p_det, "get_frame_appearance_history")
@@ -152,6 +235,11 @@ def run_analysis(
     team_anchors = (
         p_det.get_team_anchors()
         if hasattr(p_det, "get_team_anchors")
+        else None
+    )
+    frame_depth_unreliable = (
+        p_det.get_frame_depth_unreliable()
+        if hasattr(p_det, "get_frame_depth_unreliable")
         else None
     )
     frame_players = refine_player_tracks(
@@ -164,6 +252,10 @@ def run_analysis(
         runoff_y_m=cfg.court_runoff_y_m,
         smooth_window=cfg.player_smooth_window,
         hampel_window=cfg.player_hampel_window,
+        frame_depth_unreliable=frame_depth_unreliable,
+        max_speed_mps=cfg.player_max_speed_mps,
+        kinematic_sigma_px=cfg.player_kinematic_sigma_px,
+        kinematic_sigma_acc=cfg.player_kinematic_sigma_acc,
     )
 
     if not use_chunk_shuttle:
@@ -176,45 +268,55 @@ def run_analysis(
             duration_s=duration_s,
         )
     shuttle_track = clean_shuttle_track(raw_shuttle)
+    _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
-    # 4. Hit detection, 3D speed & rally FSM
-    hits = detect_hits(
-        shuttle_track=shuttle_track,
-        frame_players=frame_players,
-        audio_hits=audio_hits,
-        calibration=cal,
-        audio_window_s=cfg.hit_audio_window_s,
-        dedup_window_s=cfg.hit_dedup_window_s,
-    )
-    rallies = segment_rallies(
-        shuttle_track=shuttle_track,
-        hits=hits,
-        frame_players=frame_players,
-        calibration=cal,
-        min_duration_s=cfg.rally_min_duration_s,
-        min_hits=cfg.rally_min_hits,
-        gap_end_s=cfg.rally_gap_end_s,
-        v_terminal=cfg.shuttle_terminal_velocity_mps,
-    )
+    # 4. Hit detection, 3D speed, rally FSM & scoring (optional)
+    if cfg.enable_scoring:
+        hits = detect_hits(
+            shuttle_track=shuttle_track,
+            frame_players=frame_players,
+            audio_hits=audio_hits,
+            calibration=cal,
+            audio_window_s=cfg.hit_audio_window_s,
+            dedup_window_s=cfg.hit_dedup_window_s,
+        )
+        rallies = segment_rallies(
+            shuttle_track=shuttle_track,
+            hits=hits,
+            frame_players=frame_players,
+            calibration=cal,
+            min_duration_s=cfg.rally_min_duration_s,
+            min_hits=cfg.rally_min_hits,
+            gap_end_s=cfg.rally_gap_end_s,
+            v_terminal=cfg.shuttle_terminal_velocity_mps,
+        )
 
-    # 5. Point attribution & scoring
-    refiner = score_refiner or NoOpScoreRefiner()
-    points = score_rallies(
-        rallies, video_path=vpath, frame_players=frame_players, refiner=refiner
-    )
+        # 5. Point attribution & scoring
+        refiner = score_refiner or NoOpScoreRefiner()
+        points = score_rallies(
+            rallies, video_path=vpath, frame_players=frame_players, refiner=refiner
+        )
 
-    all_launch = [
-        s.launch_speed_kmh
-        for r in rallies
-        for s in r.shots
-        if s.launch_speed_kmh is not None
-    ]
-    all_avg = [
-        s.avg_speed_kmh
-        for r in rallies
-        for s in r.shots
-        if s.avg_speed_kmh is not None
-    ]
+        all_launch = [
+            s.launch_speed_kmh
+            for r in rallies
+            for s in r.shots
+            if s.launch_speed_kmh is not None
+        ]
+        all_avg = [
+            s.avg_speed_kmh
+            for r in rallies
+            for s in r.shots
+            if s.avg_speed_kmh is not None
+        ]
+        peak_speed = round(max(all_launch), 1) if all_launch else None
+        avg_speed = round(float(np.mean(all_avg)), 1) if all_avg else None
+    else:
+        hits = []
+        rallies = []
+        points = []
+        peak_speed = None
+        avg_speed = None
 
     analysis = MatchAnalysis(
         video=meta,
@@ -222,16 +324,18 @@ def run_analysis(
         rally_count=len(rallies),
         final_score_near=points[-1].near_score if points else 0,
         final_score_far=points[-1].far_score if points else 0,
-        peak_shuttle_speed_kmh=round(max(all_launch), 1) if all_launch else None,
-        avg_shuttle_speed_kmh=round(float(np.mean(all_avg)), 1) if all_avg else None,
+        peak_shuttle_speed_kmh=peak_speed,
+        avg_shuttle_speed_kmh=avg_speed,
         rallies=rallies,
         points=points,
         hits=hits,
         audio_hits=audio_hits,
         shuttle_track=shuttle_track,
         frame_players=frame_players,
+        player_names=dict(cfg.player_names),
     )
 
+    _log(f"[6/6] Exporting analysis JSON/CSV to {out_dir}...", verbose)
     export_match_analysis(analysis, out_dir)
     if render_video:
         render_annotated_video(
@@ -241,6 +345,11 @@ def run_analysis(
             start_s=start_s,
             duration_s=duration_s,
             video_encoder=cfg.video_encoder,
+            show_score_hud=cfg.enable_scoring,
+            player_names=cfg.player_names,
+            court_overlay_alpha=cfg.court_overlay_alpha,
+            verbose=verbose,
         )
 
+    _log(f"Pipeline finished in {_fmt_duration(time.perf_counter() - run_t0)}.", verbose)
     return analysis
