@@ -21,6 +21,7 @@ from goodminton.shuttle.tracker import MotionBlobShuttleTracker, TrackNetV3OnnxT
 from goodminton.video.audio import detect_audio_hits, extract_audio_pcm
 from goodminton.video.reader import VideoReader, extract_median_frame, probe_video
 from goodminton.viz.export import export_match_analysis
+from goodminton.viz.heatmap import render_player_heatmap
 from goodminton.viz.renderer import render_annotated_video
 
 
@@ -349,6 +350,14 @@ def run_analysis(
 
     _log(f"[6/6] Exporting analysis JSON/CSV to {out_dir}...", verbose)
     export_match_analysis(analysis, out_dir)
+    if cfg.generate_heatmap:
+        heatmap_path = out_dir / "heatmap.png"
+        render_player_heatmap(
+            analysis,
+            heatmap_path,
+            player_names=cfg.player_names,
+        )
+        _log(f"  [Heatmap] Saved court movement heatmap -> {heatmap_path}", verbose)
     if render_video:
         render_annotated_video(
             vpath,

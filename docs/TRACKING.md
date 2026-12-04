@@ -33,7 +33,7 @@ flowchart TD
 
     HF --> FSM["segment_rallies + estimate_shot_speed_3d (RK4 3D Drag Solver)"]
     FSM --> SCR["score_rallies (Landing Classification + BWF Next-Server Cross-Check)"]
-    SCR --> OUT["match_analysis.json / rallies.csv / shots.csv / annotated.mp4"]
+    SCR --> OUT["match_analysis.json / rallies.csv / shots.csv / heatmap.png / annotated.mp4"]
     RF --> OUT
     SC --> OUT
 ```
@@ -165,6 +165,7 @@ flowchart LR
 - **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
   - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking including `device`, `pose`, `fp16`, `tracknet` provider, and `batch`, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
 - **Hardware Video Encoding (`_select_video_encoder_args`)**: Selects `h264_videotoolbox` on macOS, probes `h264_nvenc` via a 1-frame runtime test (`_nvenc_is_usable()`) on CUDA hosts, and falls back to multi-threaded `libx264` (`--encoder auto|videotoolbox|nvenc|libx264`). See [COLAB.md](COLAB.md) for the Google Colab GPU workflow.
+- **Court Movement Heatmap (`src/goodminton/viz/heatmap.py`)**: Automatically renders a 5-panel calibrated BWF court density dashboard (`All Players` + `Near-1`, `Near-2`, `Far-1`, `Far-2`) as `heatmap.png` during `goodminton analyze` (`--heatmap/--no-heatmap`), showing movement distance, avg/max speeds, average base centroid, and a `TURBO` density colorbar (downweighting `is_occluded` holds `0.25×` and applying Gaussian KDE `sigma_m = 0.42 m`). Can also be generated standalone from any saved `match_analysis.json` via `goodminton heatmap <match_analysis.json> [--split] [--sigma-m ...]`.
 
 ---
 
@@ -189,3 +190,4 @@ flowchart LR
 | Physics & FSM | `rally_gap_end_s` / `rally_min_hits` | `2.2` / `2` | Inter-hit timeout & minimum rally size |
 | Rendering | `video_encoder` | `auto` | Prefers `h264_videotoolbox` / verified `h264_nvenc`, fallback `libx264` |
 | Rendering | `court_overlay_alpha` | `0.18` | Court & net wireframe opacity (`--court-alpha`) |
+| Rendering | `generate_heatmap` | `True` | Export 5-panel `heatmap.png` (`--heatmap/--no-heatmap`) |

@@ -16,6 +16,7 @@ from goodminton.core.config import PipelineConfig
 from goodminton.core.types import MatchAnalysis
 from goodminton.pipeline import run_analysis
 from goodminton.video.reader import extract_clip, extract_median_frame, probe_video
+from goodminton.viz.heatmap import render_player_heatmap
 from goodminton.web.app import create_calibration_app
 
 app = typer.Typer(help="Goodminton — AI badminton match video analyzer.")
@@ -110,6 +111,11 @@ def analyze(
         "--enable-scoring/--disable-scoring",
         help="Enable rally segmentation and score HUD (disabled by default).",
     ),
+    heatmap: bool = typer.Option(
+        True,
+        "--heatmap/--no-heatmap",
+        help="Generate court movement heatmap.png.",
+    ),
 ) -> None:
     """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
     cfg = PipelineConfig(
@@ -119,6 +125,7 @@ def analyze(
         tracknet_preprocess=preprocess,
         video_encoder=encoder,
         court_overlay_alpha=court_alpha,
+        generate_heatmap=heatmap,
         enable_scoring=enable_scoring,
         player_names={
             "Near-1": near1,
@@ -148,6 +155,51 @@ def analyze(
             f"Analysis complete: frames={len(analysis.frame_players)}, "
             f"players={cfg.player_names}, outputs={output_dir}"
         )
+
+
+@app.command("heatmap")
+def heatmap_cmd(
+    analysis_json: Path = typer.Argument(..., help="Existing match_analysis.json path."),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output PNG path (default: <json_dir>/heatmap.png).",
+    ),
+    sigma_m: float = typer.Option(
+        0.42,
+        "--sigma-m",
+        min=0.1,
+        max=2.0,
+        help="Gaussian KDE smoothing radius in meters.",
+    ),
+    split: bool = typer.Option(
+        False,
+        "--split",
+        help="Also export individual PNGs for all + each player.",
+    ),
+    near1: Optional[str] = typer.Option(None, "--near1", help="Override Near-1 display name."),
+    near2: Optional[str] = typer.Option(None, "--near2", help="Override Near-2 display name."),
+    far1: Optional[str] = typer.Option(None, "--far1", help="Override Far-1 display name."),
+    far2: Optional[str] = typer.Option(None, "--far2", help="Override Far-2 display name."),
+) -> None:
+    """Render a BWF court movement heatmap from an existing match_analysis.json."""
+    analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
+    out_path = output or (analysis_json.parent / "heatmap.png")
+    names = dict(analysis.player_names)
+    for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
+        if val is not None:
+            names[key] = val
+
+    outputs = render_player_heatmap(
+        analysis,
+        out_path,
+        player_names=names if names else None,
+        sigma_m=sigma_m,
+        split_players=split,
+    )
+    for tag, p in outputs.items():
+        typer.echo(f"Saved {tag} heatmap -> {p}")
 
 
 @app.command("eval")

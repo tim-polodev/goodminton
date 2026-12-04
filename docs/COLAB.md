@@ -81,7 +81,7 @@ Click **Runtime → Run all** (or run Cells 1–7 in order). Confirm GPU acceler
 
 ## Step 5: Download Results & Confirm Runtime Disconnect
 
-- Cell 6 copies `annotated.mp4`, `match_analysis.json`, `rallies.csv`, and `shots.csv` back to `MyDrive/goodminton/outputs/<OUTPUT_NAME>/` and verifies `annotated.mp4` is non-empty.
+- Cell 6 copies `annotated.mp4`, `heatmap.png`, `match_analysis.json`, `rallies.csv`, and `shots.csv` back to `MyDrive/goodminton/outputs/<OUTPUT_NAME>/`, displays `heatmap.png` inline, and verifies `annotated.mp4` is non-empty.
 - Cell 7 syncs the filesystem and calls `runtime.unassign()` when `AUTO_DISCONNECT = True` so Colab disconnects immediately when finished.
 - Note that downloaded model weights (`yolo11m.pt`, `tracknet3_fp32.onnx`) are cached in `MyDrive/goodminton/model_cache/` so subsequent Colab runs start much faster.
 

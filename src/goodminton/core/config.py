@@ -69,6 +69,7 @@ class PipelineConfig(BaseModel):
     # Video rendering
     video_encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = "auto"
     court_overlay_alpha: float = 0.18
+    generate_heatmap: bool = True
 
     # Audio hit detection
     audio_sample_rate: int = 48000
