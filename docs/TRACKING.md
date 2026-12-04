@@ -1,6 +1,6 @@
 # Goodminton Tracking & Analytics Architecture
 
-Goodminton analyzes stationary badminton doubles match videos (including rotated `9:16` wide-angle recordings) locally on Apple Silicon without cloud inference. Every physical measurement—court boundaries, player positions, 3D shuttlecock speed, rally segmentation, and scoring—traces back to a calibrated 3D BWF doubles court frame.
+Goodminton analyzes stationary badminton doubles match videos (including rotated `9:16` wide-angle recordings) locally on Apple Silicon or on NVIDIA CUDA GPUs (including [Google Colab](COLAB.md)) without proprietary cloud APIs. Every physical measurement—court boundaries, player positions, 3D shuttlecock speed, rally segmentation, and scoring—traces back to a calibrated 3D BWF doubles court frame.
 
 ---
 
@@ -15,8 +15,8 @@ flowchart TD
     M --> A["Acoustic Hit Onset Detection (1.5-8 kHz Bandpass + MAD SNR)"]
 
     V --> R["Single-Pass Batched VideoReader (Auto-Rotate + BGR24)"]
-    R -->|"Batch = 16 frames"| PD["YoloPosePlayerDetector (yolo11m + yolo11s-pose)"]
-    R -->|"Chunk = 8 frames"| ST["TrackNetV3OnnxTracker (CoreML / CPU)"]
+    R -->|"Batch = 16/32 frames"| PD["YoloPosePlayerDetector (yolo11m FP16-on-CUDA + optional pose)"]
+    R -->|"Chunk = 8 frames"| ST["TrackNetV3OnnxTracker (CUDA / CoreML / CPU)"]
 
     C --> PD
     C --> ST
@@ -72,10 +72,10 @@ Player tracking splits into **two-scale court-guided detection** (`detector.py`)
 
 ### 3.1 Two-Scale Court-Guided Detection (`src/goodminton/players/detector.py`)
 - **Court ROI & Far Zoom ROI (`_get_rois`)**: Projects 3D court bounds with runoff (`X ∈ [-1.6, 7.7] m`, `Y ∈ [-2.0, 14.8] m`, `Z ≤ 2.6 m`) for `court_roi`, plus a dedicated `far_roi` (`X ∈ [-1.4, 7.5] m`, `Y ∈ [6.0, 14.8] m`) to enlarge distant far-court players.
-- **Batched Detection + Pose Attachment (`detect_batch`, batch `16`)**:
-  1. `yolo11m.pt` on `court_crops` (`imgsz=960`, `iou=0.50`, `conf=0.14`) — full-court person boxes.
-  2. `yolo11m.pt` on `far_crops` (`imgsz=960`, `iou=0.62`, `conf=0.14`) — zoomed far-court person boxes.
-  3. `yolo11s-pose.pt` on `court_crops` (`imgsz=640`, `iou=0.55`) — 17 COCO keypoints attached to person boxes via `_attach_pose_keypoints` (`IoU >= 0.40`).
+- **Batched Detection + Optional Pose Attachment (`detect_batch`, default batch `16`, `--batch-size 32` on L4/A100)**:
+  1. `yolo11m.pt` on `court_crops` (`imgsz=960`, `iou=0.50`, `conf=0.14`, `half=True` on CUDA) — full-court person boxes.
+  2. `yolo11m.pt` on `far_crops` (`imgsz=960`, `iou=0.62`, `conf=0.14`, `half=True` on CUDA) — zoomed far-court person boxes.
+  3. `yolo11s-pose.pt` on `court_crops` (`imgsz=640`, `iou=0.55`, `half=True` on CUDA) — 17 COCO keypoints attached to person boxes via `_attach_pose_keypoints` (`IoU >= 0.40`). Only loaded and executed when `enable_pose=True` (automatically disabled when `enable_scoring=False` to speed up inference on both Apple Silicon and CUDA).
 - **Crop-Boundary & Duplicate Guards**:
   - `_filter_far_roi_dets`: Rejects `far_roi` detections whose bottom edge is clipped by an internal bottom boundary of `far_roi` (`fy1 < frame_h - 8 and by2 >= fy1 - 8.0`) or whose projected foot lands on the Near half (`Y < NET_Y_M - 0.8`), preventing amputated upper-body Near crops from overriding full `court_roi` Near boxes.
   - `_merge_court_and_far` & `_suppress_same_person_duplicates`: Prefers zoomed `far_dets`, merges duplicates when `IoU > 0.55` and floor distance `< 0.9 m`, and removes nested same-person boxes (`IoU >= 0.48` or `overlap_min >= 0.72` with `same_top`) while keeping genuine behind-player boxes.
@@ -125,7 +125,7 @@ flowchart LR
 ## 4. Shuttlecock Tracking
 
 ### 4.1 TrackNetV3 ONNX with `native_16x9` Portrait Slicing (`src/goodminton/shuttle/tracker.py`)
-`TrackNetV3OnnxTracker` runs `tracknet3_fp32.onnx` (`(1, 32, 288, 512)` input tensor) on `CoreMLExecutionProvider` with automatic finite-output self-check and `CPUExecutionProvider` fallback:
+`TrackNetV3OnnxTracker` runs `tracknet3_fp32.onnx` (`(1, 32, 288, 512)` input tensor) with `_select_onnx_providers` selecting `CUDAExecutionProvider` (calling `ort.preload_dlls()` when available on CUDA hosts) -> `CoreMLExecutionProvider` -> `CPUExecutionProvider`, gated by a finite-output `(1, 32, 288, 512)` dummy-tensor self-check (`ensure_ready()`):
 - **32-Channel Tensor**: Channels `0..2` = median background RGB/255; channels `3..26` = `8` consecutive RGB/255 frames; channels `27..31` = zero padding.
 - **Court-Guided Flight ROI (`_compute_active_roi`)**: Projects a 3D volume around the court (`X ∈ [-0.8, 6.9] m`, `Y ∈ [-0.5, 13.8] m`, height up to `7.5 m` for high clears).
 - **`native_16x9` 3-Band Portrait Preprocessing (`_build_crop_bands`)**: Full-frame letterboxing shrinks `9:16` (`1080×1920`) video severely with wide black pillarboxes. Instead, `native_16x9` slices `rw × round(rw * 288 / 512)` (`1080×608` -> `0.474×` scale, zero padding) across `3` overlapping horizontal bands covering `8%..82%` of the active flight ROI height. Other supported modes: `two_band` and `letterbox`.
@@ -163,7 +163,8 @@ flowchart LR
   - `player_names` maps internal slots to display names (defaults: `Near-1 -> Long`, `Near-2 -> Tung`, `Far-1 -> Tien`, `Far-2 -> Vu`; configurable via `--near1`, `--near2`, `--far1`, `--far2`) and is stored on `MatchAnalysis.player_names`.
   - `_draw_minimap` softly clamps player dots within `[x0 - 4, x0 + map_w + 4]` and `[y0 - 4, y0 + map_h + 4]` and places shadowed display names next to each dot using collision avoidance (`below / above / right / left`) clamped inside the minimap bounds. When `enable_scoring=False`, the top score HUD is omitted and the minimap sits at `top_y = 24`.
 - **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
-  - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
+  - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking including `device`, `pose`, `fp16`, `tracknet` provider, and `batch`, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
+- **Hardware Video Encoding (`_select_video_encoder_args`)**: Selects `h264_videotoolbox` on macOS, probes `h264_nvenc` via a 1-frame runtime test (`_nvenc_is_usable()`) on CUDA hosts, and falls back to multi-threaded `libx264` (`--encoder auto|videotoolbox|nvenc|libx264`). See [COLAB.md](COLAB.md) for the Google Colab GPU workflow.
 
 ---
 
@@ -171,9 +172,10 @@ flowchart LR
 
 | Subsystem | Parameter | Default | Role |
 | :--- | :--- | :--- | :--- |
-| Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + COCO keypoints |
+| Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + optional COCO keypoints |
+| Player Detector | `enable_pose` | `None` (follows `enable_scoring`) | Skips pose model & 3rd YOLO pass when scoring is off |
 | Player Detector | `player_imgsz` / `player_far_imgsz` | `960` / `960` | Resolution for court & zoomed far crops |
-| Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size |
+| Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size (`--batch-size`) |
 | Slot Tracker | `player_names` | `Long / Tung / Tien / Vu` | Display names for `Near-1/2`, `Far-1/2` |
 | Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `1.4` / `2.0` | On-court inclusion margin beyond lines (m) |
 | Slot Tracker | `player_max_occlusion_frames` | `90` | Max gap (frames) for offline interpolation |
@@ -185,5 +187,5 @@ flowchart LR
 | Physics & FSM | `enable_scoring` | `False` | Enable audio hits, rallies & score HUD (`--enable-scoring`) |
 | Physics & FSM | `shuttle_terminal_velocity_mps` | `6.7` | Badminton shuttle aerodynamic terminal speed |
 | Physics & FSM | `rally_gap_end_s` / `rally_min_hits` | `2.2` / `2` | Inter-hit timeout & minimum rally size |
-| Rendering | `video_encoder` | `auto` | Prefers `h264_videotoolbox`, fallback `libx264` |
+| Rendering | `video_encoder` | `auto` | Prefers `h264_videotoolbox` / verified `h264_nvenc`, fallback `libx264` |
 | Rendering | `court_overlay_alpha` | `0.18` | Court & net wireframe opacity (`--court-alpha`) |

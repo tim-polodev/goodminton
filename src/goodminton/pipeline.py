@@ -124,10 +124,12 @@ def run_analysis(
         _log("[Audio] Skipped (scoring disabled)", verbose)
 
     # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
+    eff_device = resolve_torch_device(cfg.device)
+    use_pose = cfg.enable_scoring if cfg.enable_pose is None else cfg.enable_pose
     p_det: PlayerDetectorBackend = player_detector or YoloPosePlayerDetector(
         det_model_name=cfg.yolo_det_model,
         model_name=cfg.yolo_model,
-        device=cfg.device,
+        device=eff_device,
         conf=cfg.player_conf,
         iou=cfg.player_iou,
         imgsz=cfg.player_imgsz,
@@ -137,6 +139,7 @@ def run_analysis(
         max_per_side=cfg.max_players_per_side,
         max_occlusion_frames=cfg.player_max_occlusion_frames,
         model_cache_dir=cfg.model_cache_dir,
+        enable_pose=use_pose,
     )
 
     if shuttle_tracker is not None:
@@ -148,6 +151,7 @@ def run_analysis(
             model_cache_dir=cfg.model_cache_dir,
             preprocess_mode=cfg.tracknet_preprocess,
             conf_threshold=cfg.tracknet_conf_threshold,
+            device=eff_device,
         )
 
     use_batch_players = hasattr(p_det, "detect_batch")
@@ -155,13 +159,21 @@ def run_analysis(
     if use_chunk_shuttle and hasattr(s_trk, "reset_stream"):
         s_trk.reset_stream()
 
+    tn_provider = "n/a"
+    if hasattr(s_trk, "ensure_ready"):
+        try:
+            tn_provider = str(s_trk.ensure_ready())
+        except Exception:
+            tn_provider = "error"
+
     frame_players: list[FramePlayers] = []
     raw_shuttle = []
     batch_size = max(8, (cfg.player_batch_size // 8) * 8)
-    eff_device = resolve_torch_device(cfg.device)
     _log(
-        f"[4/6] Tracking players & shuttlecock (device={eff_device}, batch={batch_size}, "
-        f"~{total_frames} frames)...",
+        f"[4/6] Tracking players & shuttlecock (device={eff_device}, "
+        f"pose={'on' if use_pose else 'off'}, "
+        f"fp16={'on' if getattr(p_det, 'use_half', False) else 'off'}, "
+        f"tracknet={tn_provider}, batch={batch_size}, ~{total_frames} frames)...",
         verbose,
     )
     track_t0 = time.perf_counter()

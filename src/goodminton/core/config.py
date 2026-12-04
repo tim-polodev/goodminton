@@ -36,6 +36,7 @@ class PipelineConfig(BaseModel):
     # Player detection & court filtering (doubles-first)
     yolo_det_model: str = "yolo11m.pt"
     yolo_model: str = "yolo11s-pose.pt"
+    enable_pose: bool | None = None
     player_conf: float = 0.14
     player_iou: float = 0.78
     player_imgsz: int = 960
@@ -66,7 +67,7 @@ class PipelineConfig(BaseModel):
     tracknet_batch_stride: int = 8
 
     # Video rendering
-    video_encoder: Literal["auto", "videotoolbox", "libx264"] = "auto"
+    video_encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = "auto"
     court_overlay_alpha: float = 0.18
 
     # Audio hit detection

@@ -52,6 +52,8 @@ class YoloPosePlayerDetector:
         max_per_side: int = 2,
         max_occlusion_frames: int = 75,
         model_cache_dir: Path | None = None,
+        enable_pose: bool = True,
+        use_half: bool | None = None,
     ) -> None:
         self.det_model_name = det_model_name
         self.pose_model_name = model_name
@@ -61,6 +63,8 @@ class YoloPosePlayerDetector:
         self.imgsz = imgsz
         self.far_imgsz = far_imgsz
         self.model_cache_dir = model_cache_dir
+        self.enable_pose = enable_pose
+        self.use_half = self.device.startswith("cuda") if use_half is None else bool(use_half)
         self.slot_tracker = DoublesSlotTracker(
             runoff_x_m=runoff_x_m,
             runoff_y_m=runoff_y_m,
@@ -80,14 +84,14 @@ class YoloPosePlayerDetector:
         return name
 
     def _ensure_models(self):
-        if self._det_model is None or self._pose_model is None:
+        if self._det_model is None or (self.enable_pose and self._pose_model is None):
             from ultralytics import YOLO
 
             if self._det_model is None:
                 self._det_model = YOLO(self._resolve_model_path(self.det_model_name))
-            if self._pose_model is None:
+            if self.enable_pose and self._pose_model is None:
                 self._pose_model = YOLO(self._resolve_model_path(self.pose_model_name))
-        return self._det_model, self._pose_model
+        return self._det_model, (self._pose_model if self.enable_pose else None)
 
     def _get_rois(
         self, cal: CalibrationData, w: int, h: int
@@ -304,6 +308,7 @@ class YoloPosePlayerDetector:
             iou=0.50,
             imgsz=self.imgsz,
             device=self.device,
+            half=self.use_half,
             verbose=False,
         )
         res_far_list = det_model.predict(
@@ -314,18 +319,22 @@ class YoloPosePlayerDetector:
             iou=0.62,
             imgsz=self.far_imgsz,
             device=self.device,
+            half=self.use_half,
             verbose=False,
         )
-        res_pose_list = pose_model.predict(
-            court_crops,
-            batch=bsz,
-            classes=[0],
-            conf=max(0.15, self.conf),
-            iou=0.55,
-            imgsz=640,
-            device=self.device,
-            verbose=False,
-        )
+        res_pose_list = None
+        if self.enable_pose and pose_model is not None:
+            res_pose_list = pose_model.predict(
+                court_crops,
+                batch=bsz,
+                classes=[0],
+                conf=max(0.15, self.conf),
+                iou=0.55,
+                imgsz=640,
+                device=self.device,
+                half=self.use_half,
+                verbose=False,
+            )
 
         out: list[list[PlayerDetection]] = []
         for i in range(bsz):
@@ -340,10 +349,10 @@ class YoloPosePlayerDetector:
                 h,
                 calibration,
             )
-            pose_dets = self._extract_det_list(res_pose_list[i], cx0, cy0, id_offset=200)
-
-            self._attach_pose_keypoints(court_dets, pose_dets)
-            self._attach_pose_keypoints(far_dets, pose_dets)
+            if res_pose_list is not None:
+                pose_dets = self._extract_det_list(res_pose_list[i], cx0, cy0, id_offset=200)
+                self._attach_pose_keypoints(court_dets, pose_dets)
+                self._attach_pose_keypoints(far_dets, pose_dets)
             merged = self._suppress_same_person_duplicates(
                 self._merge_court_and_far(court_dets, far_dets, calibration)
             )

@@ -86,7 +86,7 @@ def analyze(
     render_video: bool = typer.Option(False, "--render-video", help="Render annotated.mp4."),
     shuttle_backend: Literal["tracknetv3", "motion"] = typer.Option("tracknetv3", "--shuttle-backend"),
     preprocess: Literal["native_16x9", "two_band", "letterbox"] = typer.Option("native_16x9", "--preprocess"),
-    encoder: Literal["auto", "videotoolbox", "libx264"] = typer.Option("auto", "--encoder"),
+    encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
     court_alpha: float = typer.Option(
         0.18,
         "--court-alpha",
@@ -95,6 +95,12 @@ def analyze(
         help="Opacity of court and net overlay lines (0.0 hides them, 1.0 is opaque).",
     ),
     device: Literal["auto", "mps", "cuda", "cpu"] = typer.Option("auto", "--device"),
+    batch_size: int = typer.Option(
+        16,
+        "--batch-size",
+        min=8,
+        help="Frame batch size for YOLO inference (16 for M2/T4, 32 for L4/A100).",
+    ),
     near1: str = typer.Option("Long", "--near1", help="Display name for Near-1 player."),
     near2: str = typer.Option("Tung", "--near2", help="Display name for Near-2 player."),
     far1: str = typer.Option("Tien", "--far1", help="Display name for Far-1 player."),
@@ -108,6 +114,7 @@ def analyze(
     """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
     cfg = PipelineConfig(
         device=device,
+        player_batch_size=batch_size,
         shuttle_backend=shuttle_backend,
         tracknet_preprocess=preprocess,
         video_encoder=encoder,

@@ -178,9 +178,40 @@ def _fmt_duration(seconds: float) -> str:
     return f"{hrs}h{m:02d}m{s:02d}s"
 
 
+def _nvenc_is_usable() -> bool:
+    """Verify h264_nvenc actually initializes on the host GPU (not merely listed by ffmpeg)."""
+    try:
+        probe = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return probe.returncode == 0
+    except Exception:
+        return False
+
+
 def _select_video_encoder_args(preferred: str = "auto") -> list[str]:
-    """Select Apple Silicon VideoToolbox hardware H.264 encoder when available, else multi-threaded libx264."""
-    if preferred in ("auto", "videotoolbox"):
+    """Select hardware H.264 encoder (VideoToolbox on macOS, NVENC on CUDA) or multi-threaded libx264."""
+    if preferred in ("auto", "videotoolbox", "nvenc"):
+        encoders = ""
         try:
             proc = subprocess.run(
                 ["ffmpeg", "-v", "quiet", "-encoders"],
@@ -188,10 +219,17 @@ def _select_video_encoder_args(preferred: str = "auto") -> list[str]:
                 text=True,
                 check=False,
             )
-            if "h264_videotoolbox" in proc.stdout:
-                return ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-allow_sw", "1", "-pix_fmt", "yuv420p"]
+            encoders = proc.stdout or ""
         except Exception:
-            pass
+            encoders = ""
+
+        if "h264_videotoolbox" in encoders and preferred in ("auto", "videotoolbox"):
+            return ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-allow_sw", "1", "-pix_fmt", "yuv420p"]
+
+        if "h264_nvenc" in encoders and preferred in ("auto", "nvenc"):
+            if _nvenc_is_usable():
+                return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0", "-pix_fmt", "yuv420p"]
+
     return ["-c:v", "libx264", "-threads", "0", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
 
 

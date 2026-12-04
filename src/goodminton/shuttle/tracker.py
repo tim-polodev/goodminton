@@ -158,6 +158,23 @@ def _heatmap_to_full_coords(
     return full_x, full_y, peak
 
 
+def _select_onnx_providers(
+    avail: list[str], preferred_device: str = "auto"
+) -> list[list[str]]:
+    """Order ONNX Runtime execution provider fallback lists by preferred compute device."""
+    pref = (preferred_device or "auto").lower()
+    if pref == "cpu":
+        return [["CPUExecutionProvider"]]
+
+    candidates: list[list[str]] = []
+    if pref in ("auto", "cuda") and "CUDAExecutionProvider" in avail:
+        candidates.append(["CUDAExecutionProvider", "CPUExecutionProvider"])
+    if pref in ("auto", "mps") and "CoreMLExecutionProvider" in avail:
+        candidates.append(["CoreMLExecutionProvider", "CPUExecutionProvider"])
+    candidates.append(["CPUExecutionProvider"])
+    return candidates
+
+
 class TrackNetV3OnnxTracker:
     """TrackNetV3 ONNX shuttlecock tracker with 32-channel padding and 9:16 band handling."""
 
@@ -166,10 +183,13 @@ class TrackNetV3OnnxTracker:
         model_cache_dir: Path,
         preprocess_mode: str = "native_16x9",
         conf_threshold: float = 0.35,
+        device: str = "auto",
     ) -> None:
         self.model_cache_dir = model_cache_dir
         self.preprocess_mode = preprocess_mode
         self.conf_threshold = conf_threshold
+        self.device = device
+        self.active_provider: str = "uninitialized"
         self._session = None
         self._input_name: str = ""
         self._stream_key: tuple[int, int, str] | None = None
@@ -208,27 +228,50 @@ class TrackNetV3OnnxTracker:
 
         weights_path = ensure_tracknetv3_weights(self.model_cache_dir)
         avail = ort.get_available_providers()
-        if "CoreMLExecutionProvider" in avail:
-            try:
-                sess = ort.InferenceSession(
-                    str(weights_path),
-                    providers=["CoreMLExecutionProvider", "CPUExecutionProvider"],
+        pref = (self.device or "auto").lower()
+        if "CUDAExecutionProvider" in avail and pref in ("auto", "cuda"):
+            if hasattr(ort, "preload_dlls"):
+                try:
+                    ort.preload_dlls()
+                except Exception:
+                    pass
+
+        for providers in _select_onnx_providers(avail, self.device):
+            if providers[0] != "CPUExecutionProvider":
+                try:
+                    sess = ort.InferenceSession(str(weights_path), providers=providers)
+                    dummy = np.zeros((1, 32, TN_H, TN_W), dtype=np.float32)
+                    in_name = sess.get_inputs()[0].name
+                    out = sess.run(None, {in_name: dummy})[0]
+                    if np.all(np.isfinite(out)):
+                        self._session = sess
+                        self._input_name = in_name
+                        active = sess.get_providers()
+                        self.active_provider = active[0] if active else providers[0]
+                        return self._session
+                except Exception:
+                    continue
+            else:
+                self._session = ort.InferenceSession(
+                    str(weights_path), providers=["CPUExecutionProvider"]
                 )
-                dummy = np.zeros((1, 32, TN_H, TN_W), dtype=np.float32)
-                in_name = sess.get_inputs()[0].name
-                out = sess.run(None, {in_name: dummy})[0]
-                if np.all(np.isfinite(out)):
-                    self._session = sess
-                    self._input_name = in_name
-                    return self._session
-            except Exception:
-                pass
+                self._input_name = self._session.get_inputs()[0].name
+                active = self._session.get_providers()
+                self.active_provider = active[0] if active else "CPUExecutionProvider"
+                return self._session
 
         self._session = ort.InferenceSession(
             str(weights_path), providers=["CPUExecutionProvider"]
         )
         self._input_name = self._session.get_inputs()[0].name
+        active = self._session.get_providers()
+        self.active_provider = active[0] if active else "CPUExecutionProvider"
         return self._session
+
+    def ensure_ready(self) -> str:
+        """Initialize the ONNX Runtime session and return the active execution provider name."""
+        self._ensure_session()
+        return self.active_provider
 
     def _infer_band_chunk(
         self, bg_chw: np.ndarray, frames_chw: list[np.ndarray]
