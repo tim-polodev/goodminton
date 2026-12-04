@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Goodminton — Court Calibration</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #171f26;
+      --border: #273440;
+      --text: #e6edf3;
+      --muted: #8b98a5;
+      --accent: #10b981;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .canvas-pane {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      background: #0a0e12;
+      position: relative;
+      overflow: hidden;
+    }
+    #videoCanvas {
+      max-width: 100%;
+      max-height: 100%;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: crosshair;
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+    }
+    .sidebar {
+      width: 390px;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    h1 {
+      font-size: 18px;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .sub {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    button {
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      background: #202c36;
+      color: var(--text);
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { background: #293845; }
+    button.primary {
+      background: var(--accent);
+      color: #052e16;
+      border-color: var(--accent);
+    }
+    button.primary:hover { filter: brightness(1.08); }
+    button.danger { color: #fca5a5; }
+    .metrics {
+      background: #11181e;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 12px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+    }
+    .metric-val { font-weight: 700; color: var(--accent); }
+    .court-picker {
+      background: #0d1318;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      text-align: center;
+    }
+    #courtDiagram {
+      width: 100%;
+      max-width: 240px;
+      height: auto;
+      cursor: pointer;
+    }
+    .kp-list {
+      flex: 1;
+      min-height: 120px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #11181e;
+      padding: 6px;
+      font-size: 12px;
+    }
+    .kp-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 4px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .kp-item:hover { background: #1c2731; }
+    .kp-item.active { background: #144535; color: #a7f3d0; }
+    .status {
+      font-size: 12px;
+      min-height: 18px;
+      color: var(--warn);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas-pane">
+    <canvas id="videoCanvas"></canvas>
+  </div>
+  <aside class="sidebar">
+    <h1>
+      <span>Goodminton Calibration</span>
+      <span id="rmsBadge" style="font-size:12px;color:var(--muted)">RMS: —</span>
+    </h1>
+    <div class="sub">
+      Click <strong>Auto-Detect</strong> or select a BWF keypoint on the court diagram below and click/drag it on the video frame (min 6 points; include <code>net_left_top</code> / <code>net_right_top</code> for 3D net accuracy).
+    </div>
+
+    <div class="btn-row">
+      <button id="autoBtn">Auto-Detect Court</button>
+      <button id="saveBtn" class="primary">Save Calibration</button>
+      <button id="solveBtn">Re-Solve PnP</button>
+      <button id="clearBtn" class="danger">Clear Points</button>
+    </div>
+
+    <div class="metrics">
+      <div>Points: <span id="ptCount" class="metric-val">0</span></div>
+      <div>RMS Error: <span id="rmsVal" class="metric-val">—</span></div>
+      <div>Focal fx: <span id="fxVal" class="metric-val">—</span></div>
+      <div>k1 / k2: <span id="distVal" class="metric-val">—</span></div>
+    </div>
+
+    <div class="court-picker">
+      <div class="sub" style="margin-bottom:6px">
+        Active Keypoint: <strong id="activeKpLabel" style="color:var(--accent)">near_short_dl</strong>
+      </div>
+      <canvas id="courtDiagram" width="260" height="440"></canvas>
+    </div>
+
+    <div class="kp-list" id="kpList"></div>
+    <div class="status" id="statusMsg"></div>
+  </aside>
+
+  <script>
+    const videoCanvas = document.getElementById("videoCanvas");
+    const vCtx = videoCanvas.getContext("2d");
+    const courtCanvas = document.getElementById("courtDiagram");
+    const cCtx = courtCanvas.getContext("2d");
+
+    let img = new Image();
+    let info = null;
+    let keypoints2d = {};
+    let wireframe = null;
+    let activeKeypoint = "near_short_dl";
+    let draggingKey = null;
+
+    function setStatus(msg, isErr = false) {
+      const el = document.getElementById("statusMsg");
+      el.style.color = isErr ? "#f87171" : "#34d399";
+      el.textContent = msg;
+    }
+
+    function updateMetrics(cal) {
+      document.getElementById("ptCount").textContent = Object.keys(keypoints2d).length;
+      if (!cal) {
+        document.getElementById("rmsVal").textContent = "—";
+        document.getElementById("rmsBadge").textContent = "RMS: —";
+        document.getElementById("fxVal").textContent = "—";
+        document.getElementById("distVal").textContent = "—";
+        return;
+      }
+      const rms = cal.reprojection_error_px.toFixed(2) + " px";
+      document.getElementById("rmsVal").textContent = rms;
+      document.getElementById("rmsBadge").textContent = "RMS: " + rms;
+      document.getElementById("fxVal").textContent = cal.camera_matrix[0][0].toFixed(1);
+      document.getElementById("distVal").textContent =
+        cal.dist_coeffs[0].toFixed(3) + " / " + cal.dist_coeffs[1].toFixed(3);
+    }
+
+    function drawVideoCanvas() {
+      if (!img.complete || !info) return;
+      videoCanvas.width = info.width;
+      videoCanvas.height = info.height;
+      vCtx.drawImage(img, 0, 0, info.width, info.height);
+
+      if (wireframe) {
+        vCtx.lineWidth = 3;
+        vCtx.strokeStyle = "rgba(16, 255, 136, 0.85)";
+        for (const poly of wireframe.court_lines || []) {
+          if (poly.length < 2) continue;
+          vCtx.beginPath();
+          vCtx.moveTo(poly[0][0], poly[0][1]);
+          for (let i = 1; i < poly.length; i++) vCtx.lineTo(poly[i][0], poly[i][1]);
+          vCtx.stroke();
+        }
+        vCtx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+        for (const poly of wireframe.net_lines || []) {
+          if (poly.length < 2) continue;
+          vCtx.beginPath();
+          vCtx.moveTo(poly[0][0], poly[0][1]);
+          for (let i = 1; i < poly.length; i++) vCtx.lineTo(poly[i][0], poly[i][1]);
+          vCtx.stroke();
+        }
+      }
+
+      for (const [name, [u, v]] of Object.entries(keypoints2d)) {
+        const isActive = name === activeKeypoint;
+        vCtx.beginPath();
+        vCtx.arc(u, v, isActive ? 10 : 7, 0, Math.PI * 2);
+        vCtx.fillStyle = isActive ? "#f59e0b" : "#ef4444";
+        vCtx.fill();
+        vCtx.lineWidth = 2;
+        vCtx.strokeStyle = "#ffffff";
+        vCtx.stroke();
+
+        vCtx.font = "bold 20px sans-serif";
+        vCtx.fillStyle = "#ffffff";
+        vCtx.fillText(name, u + 12, v - 6);
+      }
+    }
+
+    function courtToMini(x, y, z) {
+      const padX = 28, padY = 26;
+      const cw = courtCanvas.width - 2 * padX;
+      const ch = courtCanvas.height - 2 * padY;
+      const sx = padX + (x / 6.10) * cw;
+      const sy = courtCanvas.height - padY - (y / 13.40) * ch - (z || 0) * 14;
+      return [sx, sy];
+    }
+
+    function drawCourtDiagram() {
+      if (!info) return;
+      cCtx.clearRect(0, 0, courtCanvas.width, courtCanvas.height);
+      const [x0, y1] = courtToMini(0, 0, 0);
+      const [x1, y0] = courtToMini(6.10, 13.40, 0);
+      cCtx.fillStyle = "#0b5d3b";
+      cCtx.fillRect(x0, y0, x1 - x0, y1 - y0);
+
+      cCtx.strokeStyle = "#e2e8f0";
+      cCtx.lineWidth = 1.5;
+      for (const [p0, p1] of info.court_lines_3d) {
+        const a = courtToMini(p0[0], p0[1], 0);
+        const b = courtToMini(p1[0], p1[1], 0);
+        cCtx.beginPath();
+        cCtx.moveTo(a[0], a[1]);
+        cCtx.lineTo(b[0], b[1]);
+        cCtx.stroke();
+      }
+      cCtx.strokeStyle = "#38bdf8";
+      cCtx.lineWidth = 2.5;
+      const nL = courtToMini(0, 6.70, 1.55);
+      const nR = courtToMini(6.10, 6.70, 1.55);
+      cCtx.beginPath();
+      cCtx.moveTo(nL[0], nL[1]);
+      cCtx.lineTo(nR[0], nR[1]);
+      cCtx.stroke();
+
+      for (const [name, [x, y, z]] of Object.entries(info.court_keypoints_3d)) {
+        const [px, py] = courtToMini(x, y, z);
+        const placed = Boolean(keypoints2d[name]);
+        const isActive = name === activeKeypoint;
+        cCtx.beginPath();
+        cCtx.arc(px, py, isActive ? 6 : 4, 0, Math.PI * 2);
+        cCtx.fillStyle = isActive ? "#f59e0b" : placed ? "#10b981" : "#64748b";
+        cCtx.fill();
+        cCtx.strokeStyle = "#0f172a";
+        cCtx.lineWidth = 1;
+        cCtx.stroke();
+      }
+    }
+
+    function renderKpList() {
+      const list = document.getElementById("kpList");
+      list.innerHTML = "";
+      if (!info) return;
+      for (const name of Object.keys(info.court_keypoints_3d)) {
+        const div = document.createElement("div");
+        div.className = "kp-item" + (name === activeKeypoint ? " active" : "");
+        const pt = keypoints2d[name];
+        div.innerHTML = `<span>${name}</span><span>${pt ? `(${pt[0].toFixed(0)}, ${pt[1].toFixed(0)}) ✕` : "—"}</span>`;
+        div.onclick = (e) => {
+          if (pt && e.offsetX > div.clientWidth - 36) {
+            delete keypoints2d[name];
+            renderAll();
+            maybeSolve();
+          } else {
+            activeKeypoint = name;
+            document.getElementById("activeKpLabel").textContent = name;
+            renderAll();
+          }
+        };
+        list.appendChild(div);
+      }
+    }
+
+    function renderAll() {
+      document.getElementById("activeKpLabel").textContent = activeKeypoint;
+      drawVideoCanvas();
+      drawCourtDiagram();
+      renderKpList();
+    }
+
+    async function maybeSolve() {
+      if (Object.keys(keypoints2d).length < 6) {
+        wireframe = null;
+        updateMetrics(null);
+        renderAll();
+        return;
+      }
+      const res = await fetch("/api/solve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keypoints_2d: keypoints2d, method: "manual" }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        wireframe = data.wireframe;
+        updateMetrics(data.calibration);
+        renderAll();
+        setStatus("Solved PnP (RMS " + data.calibration.reprojection_error_px.toFixed(2) + " px)");
+      } else {
+        const err = await res.json();
+        setStatus(err.detail || "Solve failed", true);
+      }
+    }
+
+    function eventToCanvasCoords(e, canvas) {
+      const rect = canvas.getBoundingClientRect();
+      return [
+        ((e.clientX - rect.left) * canvas.width) / rect.width,
+        ((e.clientY - rect.top) * canvas.height) / rect.height,
+      ];
+    }
+
+    videoCanvas.addEventListener("mousedown", (e) => {
+      const [u, v] = eventToCanvasCoords(e, videoCanvas);
+      // Check if clicking near existing pin to drag
+      for (const [name, [px, py]] of Object.entries(keypoints2d)) {
+        if (Math.hypot(u - px, v - py) < 18) {
+          draggingKey = name;
+          activeKeypoint = name;
+          renderAll();
+          return;
+        }
+      }
+      keypoints2d[activeKeypoint] = [u, v];
+      draggingKey = activeKeypoint;
+      renderAll();
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!draggingKey) return;
+      const [u, v] = eventToCanvasCoords(e, videoCanvas);
+      keypoints2d[draggingKey] = [
+        Math.max(0, Math.min(info.width, u)),
+        Math.max(0, Math.min(info.height, v)),
+      ];
+      drawVideoCanvas();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (draggingKey) {
+        draggingKey = null;
+        renderAll();
+        maybeSolve();
+      }
+    });
+
+    courtCanvas.addEventListener("click", (e) => {
+      if (!info) return;
+      const [cx, cy] = eventToCanvasCoords(e, courtCanvas);
+      let best = null, bestD = 20;
+      for (const [name, [x, y, z]] of Object.entries(info.court_keypoints_3d)) {
+        const [px, py] = courtToMini(x, y, z);
+        const d = Math.hypot(cx - px, cy - py);
+        if (d < bestD) { bestD = d; best = name; }
+      }
+      if (best) {
+        activeKeypoint = best;
+        renderAll();
+      }
+    });
+
+    document.getElementById("autoBtn").onclick = async () => {
+      setStatus("Running auto-detection...");
+      const res = await fetch("/api/auto-calibrate", { method: "POST" });
+      const data = await res.json();
+      if (data.calibration) {
+        keypoints2d = data.keypoints_2d;
+        wireframe = data.wireframe;
+        updateMetrics(data.calibration);
+        renderAll();
+        setStatus(`Auto-detected ${Object.keys(keypoints2d).length} points (RMS ${data.calibration.reprojection_error_px.toFixed(2)} px)`);
+      } else {
+        setStatus("Auto-detect did not find enough points (" + (data.diagnostics?.status || "unknown") + "). Place 6+ points manually.", true);
+      }
+    };
+
+    document.getElementById("solveBtn").onclick = maybeSolve;
+
+    document.getElementById("clearBtn").onclick = () => {
+      keypoints2d = {};
+      wireframe = null;
+      updateMetrics(null);
+      renderAll();
+      setStatus("Cleared keypoints.");
+    };
+
+    document.getElementById("saveBtn").onclick = async () => {
+      const res = await fetch("/api/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keypoints_2d: keypoints2d, method: "web_ui" }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setStatus(`Saved to ${data.output_path} (RMS ${data.reprojection_error_px.toFixed(2)} px)`);
+      } else {
+        const err = await res.json();
+        setStatus(err.detail || "Save failed", true);
+      }
+    };
+
+    async function init() {
+      const res = await fetch("/api/info");
+      info = await res.json();
+      if (info.calibration) {
+        keypoints2d = info.calibration.keypoints_2d || {};
+        wireframe = info.wireframe;
+        updateMetrics(info.calibration);
+      }
+      img.onload = renderAll;
+      img.src = "/api/frame";
+      renderAll();
+    }
+    init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,154 @@
+"""Typer CLI entrypoint for Goodminton."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Literal, Optional
+
+import cv2
+import typer
+import uvicorn
+
+from goodminton.calibration.auto_detect import auto_detect_court
+from goodminton.calibration.geometry import draw_court_overlay
+from goodminton.core.config import PipelineConfig
+from goodminton.core.types import MatchAnalysis
+from goodminton.pipeline import run_analysis
+from goodminton.video.reader import extract_clip, extract_median_frame, probe_video
+from goodminton.web.app import create_calibration_app
+
+app = typer.Typer(help="Goodminton — AI badminton match video analyzer.")
+
+
+@app.command()
+def clip(
+    video: Path = typer.Argument(..., help="Input video path."),
+    start: float = typer.Option(0.0, "--start", "-s", help="Start time in seconds."),
+    duration: float = typer.Option(60.0, "--duration", "-d", help="Duration in seconds."),
+    output: Path = typer.Option(Path("outputs/clip.mp4"), "--output", "-o", help="Output clip path."),
+) -> None:
+    """Extract a test clip preserving rotation and audio."""
+    out = extract_clip(video, output, start_s=start, duration_s=duration)
+    typer.echo(f"Saved clip to {out}")
+
+
+@app.command("calibrate-auto")
+def calibrate_auto(
+    video: Path = typer.Argument(..., help="Input video path."),
+    output: Path = typer.Option(Path("outputs/calibration.json"), "--output", "-o", help="Calibration JSON path."),
+    debug_img: Optional[Path] = typer.Option(None, "--debug-img", help="Optional debug overlay JPEG path."),
+) -> None:
+    """Automatically detect BWF court lines and solve camera calibration."""
+    meta = probe_video(video)
+    median_bg = extract_median_frame(video, num_samples=15, metadata=meta)
+    _, cal, diag = auto_detect_court(median_bg)
+    if cal is None:
+        typer.echo(f"Auto-calibration failed: {diag}", err=True)
+        if debug_img is not None:
+            debug_img.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(debug_img), median_bg)
+        raise typer.Exit(code=1)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(cal.model_dump_json(indent=2), encoding="utf-8")
+    typer.echo(
+        f"Saved calibration to {output} ({len(cal.keypoints_2d)} keypoints, RMS={cal.reprojection_error_px:.2f} px)"
+    )
+
+    if debug_img is not None:
+        debug_img.parent.mkdir(parents=True, exist_ok=True)
+        overlay = draw_court_overlay(median_bg, cal)
+        cv2.imwrite(str(debug_img), overlay)
+        typer.echo(f"Saved debug overlay to {debug_img}")
+
+
+@app.command("calibrate-ui")
+def calibrate_ui(
+    video: Path = typer.Argument(..., help="Input video path."),
+    output: Path = typer.Option(Path("outputs/calibration.json"), "--output", "-o", help="Calibration JSON path."),
+    host: str = typer.Option("127.0.0.1", help="Bind host."),
+    port: int = typer.Option(8000, help="Bind port."),
+) -> None:
+    """Launch the local FastAPI web UI for court calibration."""
+    web_app = create_calibration_app(video, output)
+    typer.echo(f"Opening Goodminton Calibration UI at http://{host}:{port}")
+    uvicorn.run(web_app, host=host, port=port)
+
+
+@app.command()
+def analyze(
+    video: Path = typer.Argument(..., help="Input video path."),
+    calibration: Optional[Path] = typer.Option(None, "--calibration", "-c", help="Existing calibration.json path."),
+    output_dir: Path = typer.Option(Path("outputs"), "--output-dir", "-o", help="Directory for outputs."),
+    start: float = typer.Option(0.0, "--start", help="Optional start offset (s)."),
+    duration: Optional[float] = typer.Option(None, "--duration", help="Optional duration (s)."),
+    render_video: bool = typer.Option(False, "--render-video", help="Render annotated.mp4."),
+    shuttle_backend: Literal["tracknetv3", "motion"] = typer.Option("tracknetv3", "--shuttle-backend"),
+    preprocess: Literal["native_16x9", "two_band", "letterbox"] = typer.Option("native_16x9", "--preprocess"),
+    encoder: Literal["auto", "videotoolbox", "libx264"] = typer.Option("auto", "--encoder"),
+    device: Literal["auto", "mps", "cuda", "cpu"] = typer.Option("auto", "--device"),
+) -> None:
+    """Run full badminton analysis (players, shuttle speed, rallies, points)."""
+    cfg = PipelineConfig(
+        device=device,
+        shuttle_backend=shuttle_backend,
+        tracknet_preprocess=preprocess,
+        video_encoder=encoder,
+    )
+    analysis = run_analysis(
+        video_path=video,
+        calibration_path=calibration,
+        output_dir=output_dir,
+        config=cfg,
+        start_s=start,
+        duration_s=duration,
+        render_video=render_video,
+    )
+    typer.echo(
+        f"Analysis complete: rallies={analysis.rally_count}, "
+        f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
+        f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, "
+        f"outputs={output_dir}"
+    )
+
+
+@app.command("eval")
+def evaluate(
+    prediction: Path = typer.Argument(..., help="match_analysis.json path."),
+    ground_truth: Path = typer.Argument(..., help="Ground-truth JSON path with `rallies` list."),
+) -> None:
+    """Evaluate predicted rally counts, timestamps, and points against ground truth."""
+    pred = MatchAnalysis.model_validate_json(prediction.read_text(encoding="utf-8"))
+    gt = json.loads(ground_truth.read_text(encoding="utf-8"))
+    gt_rallies = gt.get("rallies", [])
+
+    matched = 0
+    winner_correct = 0
+    for gr in gt_rallies:
+        gs, ge = float(gr["start_s"]), float(gr["end_s"])
+        best_r = min(
+            pred.rallies,
+            key=lambda r: abs(r.start_s - gs) + abs(r.end_s - ge),
+            default=None,
+        )
+        if best_r and abs(best_r.start_s - gs) <= 1.5 and abs(best_r.end_s - ge) <= 1.5:
+            matched += 1
+            if "winner_side" in gr:
+                pt = next((p for p in pred.points if p.rally_idx == best_r.rally_idx), None)
+                if pt and pt.winner_side == gr["winner_side"]:
+                    winner_correct += 1
+
+    typer.echo(
+        f"Predicted rallies: {pred.rally_count} vs GT: {len(gt_rallies)} | "
+        f"Timestamp matches (±1.5s): {matched}/{len(gt_rallies)} | "
+        f"Winner matches: {winner_correct}/{len(gt_rallies)}"
+    )
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,246 @@
+"""End-to-end Goodminton match analysis orchestrator."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from goodminton.analytics.rally_fsm import segment_rallies
+from goodminton.analytics.scoring import NoOpScoreRefiner, score_rallies
+from goodminton.calibration.auto_detect import auto_detect_court
+from goodminton.core.config import PipelineConfig
+from goodminton.core.interfaces import PlayerDetectorBackend, ScoreRefinerBackend, ShuttleTrackerBackend
+from goodminton.core.types import CalibrationData, FramePlayers, MatchAnalysis
+from goodminton.physics.hits import detect_hits
+from goodminton.players.detector import YoloPosePlayerDetector
+from goodminton.players.slot_tracker import refine_player_tracks
+from goodminton.shuttle.postprocess import clean_shuttle_track
+from goodminton.shuttle.tracker import MotionBlobShuttleTracker, TrackNetV3OnnxTracker
+from goodminton.video.audio import detect_audio_hits, extract_audio_pcm
+from goodminton.video.reader import VideoReader, extract_median_frame, probe_video
+from goodminton.viz.export import export_match_analysis
+from goodminton.viz.renderer import render_annotated_video
+
+
+def run_analysis(
+    video_path: str | Path,
+    calibration_path: str | Path | None = None,
+    output_dir: str | Path = "outputs",
+    config: PipelineConfig | None = None,
+    start_s: float = 0.0,
+    duration_s: float | None = None,
+    render_video: bool = False,
+    player_detector: PlayerDetectorBackend | None = None,
+    shuttle_tracker: ShuttleTrackerBackend | None = None,
+    score_refiner: ScoreRefinerBackend | None = None,
+) -> MatchAnalysis:
+    """Run the full badminton video analysis pipeline and export results."""
+    cfg = config or PipelineConfig()
+    vpath = Path(video_path)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = probe_video(vpath)
+    median_bg = extract_median_frame(
+        vpath, num_samples=17, start_s=start_s, duration_s=duration_s, metadata=meta
+    )
+
+    if calibration_path is not None and Path(calibration_path).exists():
+        cal = CalibrationData.model_validate_json(Path(calibration_path).read_text(encoding="utf-8"))
+    else:
+        _, cal, diag = auto_detect_court(median_bg)
+        if cal is None:
+            raise RuntimeError(
+                f"Auto court calibration failed ({diag}). Run `goodminton calibrate-ui {vpath}` first."
+            )
+        (out_dir / "calibration.json").write_text(cal.model_dump_json(indent=2), encoding="utf-8")
+
+    # 1. Audio hit onset detection
+    audio_hits = []
+    if meta.has_audio:
+        pcm = extract_audio_pcm(
+            vpath, sr=cfg.audio_sample_rate, start_s=start_s, duration_s=duration_s
+        )
+        audio_hits = detect_audio_hits(
+            pcm,
+            sr=cfg.audio_sample_rate,
+            start_s=start_s,
+            low_hz=cfg.audio_bandpass_low_hz,
+            high_hz=cfg.audio_bandpass_high_hz,
+            min_gap_s=cfg.audio_min_hit_gap_s,
+            prominence_sigma=cfg.audio_peak_prominence,
+        )
+
+    # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
+    p_det: PlayerDetectorBackend = player_detector or YoloPosePlayerDetector(
+        det_model_name=cfg.yolo_det_model,
+        model_name=cfg.yolo_model,
+        device=cfg.device,
+        conf=cfg.player_conf,
+        iou=cfg.player_iou,
+        imgsz=cfg.player_imgsz,
+        far_imgsz=cfg.player_far_imgsz,
+        runoff_x_m=cfg.court_runoff_x_m,
+        runoff_y_m=cfg.court_runoff_y_m,
+        max_per_side=cfg.max_players_per_side,
+        max_occlusion_frames=cfg.player_max_occlusion_frames,
+        model_cache_dir=cfg.model_cache_dir,
+    )
+
+    if shuttle_tracker is not None:
+        s_trk = shuttle_tracker
+    elif cfg.shuttle_backend == "motion":
+        s_trk = MotionBlobShuttleTracker()
+    else:
+        s_trk = TrackNetV3OnnxTracker(
+            model_cache_dir=cfg.model_cache_dir,
+            preprocess_mode=cfg.tracknet_preprocess,
+            conf_threshold=cfg.tracknet_conf_threshold,
+        )
+
+    use_batch_players = hasattr(p_det, "detect_batch")
+    use_chunk_shuttle = hasattr(s_trk, "process_frames_chunk")
+    if use_chunk_shuttle and hasattr(s_trk, "reset_stream"):
+        s_trk.reset_stream()
+
+    frame_players: list[FramePlayers] = []
+    raw_shuttle = []
+    batch_size = max(8, (cfg.player_batch_size // 8) * 8)
+
+    buf_frames: list[np.ndarray] = []
+    buf_idx: list[int] = []
+    buf_ts: list[float] = []
+
+    def _flush_batch() -> None:
+        if not buf_frames:
+            return
+        if use_batch_players:
+            p_batch = p_det.detect_batch(buf_frames, buf_idx, buf_ts, cal)  # type: ignore[attr-defined]
+            for f_i, t_s, pl in zip(buf_idx, buf_ts, p_batch):
+                frame_players.append(
+                    FramePlayers(frame_idx=f_i, timestamp_s=round(t_s, 4), players=pl)
+                )
+        else:
+            for f_i, t_s, fr in zip(buf_idx, buf_ts, buf_frames):
+                pl = p_det.detect_frame(fr, f_i, t_s, cal)
+                frame_players.append(
+                    FramePlayers(frame_idx=f_i, timestamp_s=round(t_s, 4), players=pl)
+                )
+        if use_chunk_shuttle:
+            raw_shuttle.extend(
+                s_trk.process_frames_chunk(buf_frames, buf_idx, buf_ts, median_bg, cal)  # type: ignore[attr-defined]
+            )
+        buf_frames.clear()
+        buf_idx.clear()
+        buf_ts.clear()
+
+    with VideoReader(vpath, start_s=start_s, duration_s=duration_s, metadata=meta) as reader:
+        for f_idx, ts, frame in reader:
+            buf_frames.append(frame)
+            buf_idx.append(f_idx)
+            buf_ts.append(ts)
+            if len(buf_frames) >= batch_size:
+                _flush_batch()
+        _flush_batch()
+
+    frame_hists = (
+        p_det.get_frame_appearance_history()
+        if hasattr(p_det, "get_frame_appearance_history")
+        else None
+    )
+    team_anchors = (
+        p_det.get_team_anchors()
+        if hasattr(p_det, "get_team_anchors")
+        else None
+    )
+    frame_players = refine_player_tracks(
+        frame_players,
+        calibration=cal,
+        frame_hists=frame_hists,
+        team_anchors=team_anchors,
+        max_gap_frames=cfg.player_max_occlusion_frames,
+        runoff_x_m=cfg.court_runoff_x_m,
+        runoff_y_m=cfg.court_runoff_y_m,
+        smooth_window=cfg.player_smooth_window,
+        hampel_window=cfg.player_hampel_window,
+    )
+
+    if not use_chunk_shuttle:
+        raw_shuttle = s_trk.track_video(
+            vpath,
+            metadata=meta,
+            median_bg_bgr=median_bg,
+            calibration=cal,
+            start_s=start_s,
+            duration_s=duration_s,
+        )
+    shuttle_track = clean_shuttle_track(raw_shuttle)
+
+    # 4. Hit detection, 3D speed & rally FSM
+    hits = detect_hits(
+        shuttle_track=shuttle_track,
+        frame_players=frame_players,
+        audio_hits=audio_hits,
+        calibration=cal,
+        audio_window_s=cfg.hit_audio_window_s,
+        dedup_window_s=cfg.hit_dedup_window_s,
+    )
+    rallies = segment_rallies(
+        shuttle_track=shuttle_track,
+        hits=hits,
+        frame_players=frame_players,
+        calibration=cal,
+        min_duration_s=cfg.rally_min_duration_s,
+        min_hits=cfg.rally_min_hits,
+        gap_end_s=cfg.rally_gap_end_s,
+        v_terminal=cfg.shuttle_terminal_velocity_mps,
+    )
+
+    # 5. Point attribution & scoring
+    refiner = score_refiner or NoOpScoreRefiner()
+    points = score_rallies(
+        rallies, video_path=vpath, frame_players=frame_players, refiner=refiner
+    )
+
+    all_launch = [
+        s.launch_speed_kmh
+        for r in rallies
+        for s in r.shots
+        if s.launch_speed_kmh is not None
+    ]
+    all_avg = [
+        s.avg_speed_kmh
+        for r in rallies
+        for s in r.shots
+        if s.avg_speed_kmh is not None
+    ]
+
+    analysis = MatchAnalysis(
+        video=meta,
+        calibration=cal,
+        rally_count=len(rallies),
+        final_score_near=points[-1].near_score if points else 0,
+        final_score_far=points[-1].far_score if points else 0,
+        peak_shuttle_speed_kmh=round(max(all_launch), 1) if all_launch else None,
+        avg_shuttle_speed_kmh=round(float(np.mean(all_avg)), 1) if all_avg else None,
+        rallies=rallies,
+        points=points,
+        hits=hits,
+        audio_hits=audio_hits,
+        shuttle_track=shuttle_track,
+        frame_players=frame_players,
+    )
+
+    export_match_analysis(analysis, out_dir)
+    if render_video:
+        render_annotated_video(
+            vpath,
+            out_dir / "annotated.mp4",
+            analysis,
+            start_s=start_s,
+            duration_s=duration_s,
+            video_encoder=cfg.video_encoder,
+        )
+
+    return analysis
