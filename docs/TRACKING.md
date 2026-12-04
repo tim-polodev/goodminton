@@ -1,0 +1,161 @@
+# Goodminton Tracking & Analytics Architecture
+
+Goodminton analyzes stationary badminton doubles match videos (including rotated `9:16` wide-angle recordings) locally on Apple Silicon without cloud inference. Every physical measurement—court boundaries, player positions, 3D shuttlecock speed, rally segmentation, and scoring—traces back to a calibrated 3D BWF doubles court frame.
+
+---
+
+## 1. End-to-End Architecture
+
+`run_analysis` in `src/goodminton/pipeline.py` orchestrates a **single-pass video decode** paired with batched neural inference, offline multi-frame refinement, audio-visual hit fusion, and hardware-accelerated annotated rendering:
+
+```mermaid
+flowchart TD
+    V["Input Video + Audio"] --> M["Median Background Frame (17 samples) & Audio PCM (48 kHz)"]
+    M --> C["Auto / Manual Court Calibration -> Camera Intrinsics & Extrinsics"]
+    M --> A["Acoustic Hit Onset Detection (1.5-8 kHz Bandpass + MAD SNR)"]
+
+    V --> R["Single-Pass Batched VideoReader (Auto-Rotate + BGR24)"]
+    R -->|"Batch = 16 frames"| PD["YoloPosePlayerDetector (yolo11m + yolo11s-pose)"]
+    R -->|"Chunk = 8 frames"| ST["TrackNetV3OnnxTracker (CoreML / CPU)"]
+
+    C --> PD
+    C --> ST
+    M --> ST
+
+    PD --> TR["DoublesSlotTracker (Online Hungarian Re-ID + Hold)"]
+    TR --> RF["refine_player_tracks (Viterbi Swap Fix + Gap Interp + Hampel/Savgol)"]
+    ST --> SC["clean_shuttle_track (Static/Spike/Orphan Filter + Short-Gap Interp)"]
+
+    RF --> HF["detect_hits (Shuttle Reversal + Wrist/BBox Proximity + Audio Match)"]
+    SC --> HF
+    A --> HF
+    C --> HF
+
+    HF --> FSM["segment_rallies + estimate_shot_speed_3d (RK4 3D Drag Solver)"]
+    FSM --> SCR["score_rallies (Landing Classification + BWF Next-Server Cross-Check)"]
+    SCR --> OUT["match_analysis.json / rallies.csv / shots.csv / annotated.mp4"]
+```
+
+---
+
+## 2. Court Calibration & 3D Geometry
+
+### Canonical BWF Doubles Coordinate Frame (`src/goodminton/calibration/court_model.py`)
+All 2D/3D spatial projections operate in right-handed BWF court meters:
+- Origin `(0, 0, 0)`: near-left doubles corner.
+- `+X` (`0.00 m` to `6.10 m`): left to right (`dl=0.00`, `sl=0.46`, `c=3.05`, `sr=5.64`, `dr=6.10`).
+- `+Y` (`0.00 m` to `13.40 m`): near baseline toward far baseline (`near_base=0.00`, `near_long=0.76`, `near_short=4.72`, `net=6.70`, `far_short=8.68`, `far_long=12.64`, `far_base=13.40`).
+- `+Z`: vertical height above floor (`Z = 0.0` floor, `NET_POST_HEIGHT_M = 1.55 m`, `NET_CENTER_HEIGHT_M = 1.524 m`).
+
+### Automatic Court Detection (`src/goodminton/calibration/auto_detect.py`)
+1. **Green Mat Segmentation**: Thresholds HSV (`H ∈ [35, 98]`, `S ≥ 30`, `V ≥ 35`), applies morphological open/close, keeps the largest connected component, and dilates by `21×21` px to retain boundary sidelines.
+2. **White Line Extraction**: Applies a `19×19` LAB lightness (`L`) morphological top-hat filter masked to the green mat (`S < 95`, `L > 110`) to isolate court tape under uneven indoor lighting.
+3. **Distortion-Aware Curve Fitting**: Extracts `HoughLinesP` segments and fits quadratic curves (`x(y)` for longitudinal lines, `y(x)` for transverse lines when span `> 180 px`, linear otherwise), post-merging duplicate parallel edges within `22 px`.
+4. **Two-Stage BWF Hypothesis Matching**:
+   - **Stage 1 (Fast Planar Screening)**: Enumerates valid monotonic line assignments across intersections (`>= 6` visible keypoints), runs multi-scale `cv2.solvePnPGeneric(..., SOLVEPNP_IPPE)` enforcing camera above floor (`Zcam > 0.1 m`) behind the near court (`Ycam < 2.0 m`, `-4.0 <= Xcam <= 10.1`), keeping hypotheses with `RMS < 48 px`.
+   - **Stage 2 (Nonlinear Refinement)**: Optimizes `[log(fx), k1, k2, rvec, tvec]` via `scipy.optimize.least_squares` (`loss="soft_l1"`, `f_scale=4.0`), snaps all projected floor keypoints to bright line peaks, re-solves, and locates net post tops (`net_left_top`, `net_right_top`) along the net tape lightness profile.
+- An optional FastAPI + HTML5 Canvas UI (`src/goodminton/web/app.py`, `src/goodminton/web/static/index.html`) previews auto-detected lines and allows manual refinement (`goodminton calibrate-ui`).
+
+### Projection & Ray Casting (`src/goodminton/calibration/geometry.py`)
+- `project_3d_to_pixel`: Projects `(N, 3)` meters into distorted `(u, v)` image pixels via `cv2.projectPoints`.
+- `pixel_to_ray_3d`: Undistorts `(u, v)` with `cv2.undistortPoints` and transforms the normalized camera ray into world origin + unit direction vector.
+- `pixel_to_court_xy(cal, u, v, z=0.0)`: Intersects the pixel ray with horizontal plane `Z = z` (floor projection when `z=0.0`, hip projection when `z=0.95`).
+- `pixel_to_height_at_xy(cal, u, v, target_x, target_y)`: Computes vertical `Z` along the camera ray closest to vertical line `(target_x, target_y)` (used for wrist and shuttle hit heights).
+
+---
+
+## 3. Player Detection & Persistent 4-Slot Tracking
+
+Player tracking splits into **two-scale court-guided detection** (`detector.py`), **online persistent slot association** (`DoublesSlotTracker` in `slot_tracker.py`), and **offline multi-frame refinement** (`refine_player_tracks` in `slot_tracker.py`).
+
+### 3.1 Two-Scale Court-Guided Detection (`src/goodminton/players/detector.py`)
+- **Court ROI & Far Zoom ROI (`_get_rois`)**: Projects 3D court bounds with runoff (`X ∈ [-1.6, 7.7] m`, `Y ∈ [-2.0, 14.8] m`, `Z ≤ 2.6 m`) for `court_roi`, plus a dedicated `far_roi` (`X ∈ [-1.4, 7.5] m`, `Y ∈ [6.0, 14.8] m`) to enlarge distant far-court players.
+- **Batched Detection + Pose Attachment (`detect_batch`, batch `16`)**:
+  1. `yolo11m.pt` on `court_crops` (`imgsz=960`, `iou=0.50`, `conf=0.14`) — full-court person boxes.
+  2. `yolo11m.pt` on `far_crops` (`imgsz=960`, `iou=0.62`, `conf=0.14`) — zoomed far-court person boxes.
+  3. `yolo11s-pose.pt` on `court_crops` (`imgsz=640`, `iou=0.55`) — 17 COCO keypoints attached to person boxes via `_attach_pose_keypoints` (`IoU >= 0.40`).
+- **Crop-Boundary & Duplicate Guards**:
+  - `_filter_far_roi_dets`: Rejects `far_roi` detections whose bottom edge is clipped by an internal bottom boundary of `far_roi` (`fy1 < frame_h - 8 and by2 >= fy1 - 8.0`) or whose projected foot lands on the Near half (`Y < NET_Y_M - 0.8`), preventing amputated upper-body Near crops from overriding full `court_roi` Near boxes.
+  - `_merge_court_and_far` & `_suppress_same_person_duplicates`: Prefers zoomed `far_dets`, merges duplicates when `IoU > 0.55` and floor distance `< 0.9 m`, and removes nested same-person boxes (`IoU >= 0.48` or `overlap_min >= 0.72` with `same_top`) while keeping genuine behind-player boxes.
+
+### 3.2 Shoe-Sole Projection & Occlusion Handling (`src/goodminton/players/slot_tracker.py`)
+- **Why shoe soles (`bbox y2`), not pose ankles**: Pose ankles sit ~14 px above shoe soles on far players (~`+0.96 m` depth shift) and toggle near the confidence threshold frame-to-frame. `_project_detection_court_xy` projects bottom-center `(x_mid, y2)` directly onto `Z = 0.0` (while retaining `keypoints_xyc` for `_estimate_wrist_height`), eliminating ankle-toggle depth jumps.
+- **4-Case Bottom-Occlusion Classification (`_classify_bottom_occlusion` & `_has_foreground_bottom_overlap`)**:
+  - Computes expected pixel height `h_exp = _expected_person_height_px(cal, cx, cy, height_m=1.70)`.
+  - Detects **image-edge truncation** (`border <= 4 px` and `det_h < 0.72 * h_exp`), **same-side foreground occlusion**, **cross-net occlusion** (`Near` player `det_w` much wider blocking a `Far` player's legs across the net), and **bent-over foreground overlap** (`inter_x / det_w >= 0.38`, `fy1 - 6 <= y2 <= fy2 - 8`, `bh < 0.82 * slot.bbox_size_ema[1]`).
+  - When behind a **same-side** player: prefers hip midpoint projected at `Z = 0.95 m` or foreground-scaled `y2_est = min(fg_y2 - 4, y1 + 0.86 * fg_h)`.
+  - When **cross-net** or **edge occluded**: estimates `y2_slot = max(by2, by1 + slot.bbox_size_ema[1])` instead of projecting raised torso bottoms onto `Z = 0`, and damps `Y` updates (`0.25 * xy_est[1] + 0.75 * slot.xy[1]`, clamped to `±0.45 m`) while freezing `bbox_size_ema` and appearance histograms.
+
+### 3.3 60-D Chromatic + Achromatic Appearance Re-ID
+- `extract_appearance_descriptor`: Masks green court/curtain pixels (`H ∈ [35, 98]`, `S ≥ 35`) across two torso crops—**upper jersey** (`y ∈ [0.14, 0.48] bh`, `x ∈ [0.08, 0.92] bw`) and **lower shorts** (`y ∈ [0.48, 0.78] bh`, `x ∈ [0.15, 0.85] bw`). Each zone encodes a **30-D normalized histogram**:
+  - Bins `0..23`: Chromatic (`S >= 50, V >= 35`) — `12` Hue × `2` Value bands (`V >= 125`).
+  - Bins `24..29`: Achromatic (`black / grey / white`) — `6` Value bins (`0..255`).
+- **Adaptive Per-Team Weighting (`_team_appearance_weights`)**: Measures clean upper vs. lower separation between teammates (`sep_u`, `sep_l`) and weights `w_u = clip((sep_u + 0.05) / (sep_u + sep_l + 0.10), 0.15, 0.85)` so whichever garment differs more (e.g., white vs. black shorts on Near; jersey sleeves vs. shorts on Far) dominates Bhattacharyya matching (`appearance_distance`).
+- **Anchor Protection (`_update_slot_appearance`)**: Accumulates up to `30` unoccluded high-confidence (`>= 0.45`, `max_other_iou < 0.08`, away from frame edges) crops into a frozen `anchor_hist` plus an EMA (`0.92/0.08`). An anti-poisoning check blocks EMA updates whenever a crop is closer to the teammate's anchor than the slot's own anchor.
+
+### 3.4 Online Assignment & Standing-Still Hold
+- Detections inside court + runoff (`±1.4 m` X, `±2.0 m` Y) split at `Y = NET_Y_M` into `"near"` and `"far"` pools (`Near-1`, `Near-2`, `Far-1`, `Far-2`).
+- `linear_sum_assignment` solves per-side slot-to-candidate assignment combining normalized court distance (`active_gate_base`: `1.45 m` Near / `1.65 m` Far, widening to `min(3.2, 1.5 + 0.08 * missed)` or `4.5 m` when appearance strongly matches), adaptive `appearance_distance`, `IoU`, and a `0.25` same-side X-crossing swap hysteresis penalty.
+- **Standing-still hold**: If a slot has no valid detection in a frame, `DoublesSlotTracker` keeps it at its exact last `court_xy` and `bbox_xyxy` with zero velocity drift (`speed_mps = 0.0`, `is_occluded = True`) and **no slot expiry**, preserving lock through long stationary pauses or extended occlusions.
+
+### 3.5 Offline Multi-Frame Refinement (`refine_player_tracks`)
+
+```mermaid
+flowchart LR
+    RAW["Online FramePlayers + Clean Crop Hists"] --> VDP["verify_and_fix_team_swaps (2-State Viterbi DP)"]
+    VDP --> GAP["interpolate_player_gaps (<= 90 Frames Linear Bridge)"]
+    GAP --> HMP["Hampel Rolling Median (win=7, 0.28m / 18px)"]
+    HMP --> SG["Savitzky-Golay Zero-Phase (xy win=9, bbox win=5) + Central-Diff Speed"]
+```
+
+1. **Global Swap Repair (`verify_and_fix_team_swaps`)**: Marks ambiguity frames (either slot occluded/missing, `bbox IoU >= 0.05`, court distance `< 0.9 m`, or 1-frame jump `> 0.75 m`), groups clean runs (`>= 2` frames), and runs a 2-state Viterbi DP (`state 0 = normal`, `state 1 = swapped`) over global appearance evidence + endpoint physical continuity (`switch_penalty = 0.8`). Transition gaps at state flips (`<= 90` frames) are flagged occluded for smooth bridging.
+2. **Bidirectional Gap Interpolation (`interpolate_player_gaps`)**: Linearly interpolates `court_xy` and `bbox_xyxy` between real detections separated by `1..max_gap_frames` (`90`).
+3. **Lookahead Despiking & Smoothing (`smooth_player_trajectories`)**: Runs a `7`-frame rolling-median Hampel filter (`court_xy`: `max(0.28 m, 3.0 * 1.4826 * MAD)`, `bbox`: `max(18 px, 3.5 * 1.4826 * MAD)`), applies zero-phase `savgol_filter` (`polyorder=2`, window `9` for `court_xy`, window `5` for `bbox_xyxy`), clamps to court+runoff bounds, and recomputes `speed_mps` by central differences (`k = ±2` frames, clamped to `11.0 m/s`, `0.0` for stationary holds).
+
+---
+
+## 4. Shuttlecock Tracking
+
+### 4.1 TrackNetV3 ONNX with `native_16x9` Portrait Slicing (`src/goodminton/shuttle/tracker.py`)
+`TrackNetV3OnnxTracker` runs `tracknet3_fp32.onnx` (`(1, 32, 288, 512)` input tensor) on `CoreMLExecutionProvider` with automatic finite-output self-check and `CPUExecutionProvider` fallback:
+- **32-Channel Tensor**: Channels `0..2` = median background RGB/255; channels `3..26` = `8` consecutive RGB/255 frames; channels `27..31` = zero padding.
+- **Court-Guided Flight ROI (`_compute_active_roi`)**: Projects a 3D volume around the court (`X ∈ [-0.8, 6.9] m`, `Y ∈ [-0.5, 13.8] m`, height up to `7.5 m` for high clears).
+- **`native_16x9` 3-Band Portrait Preprocessing (`_build_crop_bands`)**: Full-frame letterboxing shrinks `9:16` (`1080×1920`) video severely with wide black pillarboxes. Instead, `native_16x9` slices `rw × round(rw * 288 / 512)` (`1080×608` -> `0.474×` scale, zero padding) across `3` overlapping horizontal bands covering `8%..82%` of the active flight ROI height. Other supported modes: `two_band` and `letterbox`.
+- **Heatmap Decoding & Multi-Band Selection**: Applies sigmoid if outputs are raw logits, finds peaks `>= conf_threshold` (`0.35`), refines `(x, y)` via a `5×5` weighted centroid around the peak, and maps back to full-frame pixels. Across the 3 bands, peaks within `180 px` of a visible detection in the last `1..4` frames receive a `+0.12` continuity bonus.
+- `MotionBlobShuttleTracker` serves as a lightweight background-subtraction + frame-diff fallback/testing backend (`--shuttle-backend motion`).
+
+### 4.2 Trajectory Cleaning (`src/goodminton/shuttle/postprocess.py`)
+`clean_shuttle_track` applies 4 sequential passes:
+1. **Static False-Positive Suppression**: Drops detections that remain within `7.0 px` for `>= 8` neighboring visible frames (e.g., ceiling lights, bright net tape, wall glare).
+2. **Jump Spike Rejection**: Drops single-frame spikes jumping `> 220 px/frame` out and back while neighbors remain consistent.
+3. **Connected-Tracklet Orphan Filter**: Clusters detections separated by `<= 3` frames and `<= 190 px/frame` into tracklets; drops isolated 1-frame flickers and weak 2-frame bursts (`max_conf < 0.72`).
+4. **Short-Gap Interpolation**: Linearly bridges gaps of `1..4` frames when displacement `<= 180 px * (gap + 1)`, marking points `interpolated=True`.
+
+---
+
+## 5. Hit Detection, 3D Speed, Rally FSM & Scoring
+
+- **Acoustic Onset Detection (`src/goodminton/video/audio.py`)**: Extracts `48 kHz` mono PCM via `ffmpeg`, applies a 4th-order `1.5–8 kHz` Butterworth bandpass (`sosfiltfilt`), computes `15 ms`-window RMS (`5 ms` hop) + positive flux (`0.5 * rms + 1.5 * diff`), and detects peaks above a `0.6 s` local median + MAD SNR floor (`min_gap_s=0.22`, `prominence_sigma=2.5`) with a global noise floor and `15 ms` edge guard.
+- **Audio-Visual Hit Fusion (`src/goodminton/physics/hits.py`)**: `detect_hits` identifies shuttle velocity inflections (`angle > 34°` or `vy` reversal `> 140 px/s`), matches nearest players (weighting visible wrists by `0.85×`), fuses audio onsets within `±0.14 s` (`+0.35` confidence boost or player-nearby audio recovery within `140 px` and `±2` frames), deduplicates within `0.25 s`, keeps audio-matched or high-confidence (`>= 0.62`) hits, and estimates `hit_pos_3d` by blending shuttle ray height (`65%`) with wrist height (`35%`).
+- **3D Aerodynamic Speed Solver (`src/goodminton/physics/speed_3d.py`)**: Fits `[x0, y0, z0, vx0, vy0, vz0]` of an RK4 quadratic aerodynamic drag trajectory (`a = [0, 0, -9.81] - (g / v_terminal^2) * |v| * v`, `v_terminal=6.7 m/s`) against observed shuttle `(u, v)` pixels and soft 3D start/end priors via `scipy.optimize.least_squares` (`soft_l1`, `tier2_drag3d`). Falls back to chord distance over shot duration (`tier1_avg`) if fewer than `4` observations exist or reprojection RMS `>= 60 px`.
+- **Rally FSM & BWF Scoring (`src/goodminton/analytics/rally_fsm.py`, `src/goodminton/analytics/scoring.py`)**:
+  - `segment_rallies` groups hits into rallies (`gap_end_s = 2.2 s`, extending up to `1.45 * gap_end_s` when shuttle visibility `>= 45%`), requiring `>= 2` hits or duration `>= 1.2 s`.
+  - `score_rallies` classifies endpoints (`net_fault`, `in_bounds`, `out_of_bounds`) from landing XY, cross-checks against Rally `N+1`'s `serving_side` under BWF rally-point rules (point winner serves next), and flags disagreements with `needs_review = True`.
+
+---
+
+## 6. Key Configuration Defaults (`src/goodminton/core/config.py`)
+
+| Subsystem | Parameter | Default | Role |
+| :--- | :--- | :--- | :--- |
+| Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + COCO keypoints |
+| Player Detector | `player_imgsz` / `player_far_imgsz` | `960` / `960` | Resolution for court & zoomed far crops |
+| Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size |
+| Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `1.4` / `2.0` | On-court inclusion margin beyond lines (m) |
+| Slot Tracker | `player_max_occlusion_frames` | `90` | Max gap (frames) for offline interpolation |
+| Slot Tracker | `player_hampel_window` / `player_smooth_window` | `7` / `9` | Outlier despiking & zero-phase smoothing |
+| Shuttle Tracker | `tracknet_preprocess` | `native_16x9` | Portrait-safe 3-band crop mode |
+| Shuttle Tracker | `tracknet_conf_threshold` | `0.35` | Heatmap peak confidence threshold |
+| Physics & FSM | `shuttle_terminal_velocity_mps` | `6.7` | Badminton shuttle aerodynamic terminal speed |
+| Physics & FSM | `rally_gap_end_s` / `rally_min_hits` | `2.2` / `2` | Inter-hit timeout & minimum rally size |
+| Rendering | `video_encoder` | `auto` | Prefers `h264_videotoolbox`, fallback `libx264` |
