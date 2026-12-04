@@ -6,7 +6,7 @@ Goodminton analyzes stationary badminton doubles match videos (including rotated
 
 ## 1. End-to-End Architecture
 
-`run_analysis` in `src/goodminton/pipeline.py` orchestrates a **single-pass video decode** paired with batched neural inference, offline multi-frame refinement, audio-visual hit fusion, and hardware-accelerated annotated rendering:
+`run_analysis` in `src/goodminton/pipeline.py` orchestrates a **single-pass video decode** paired with batched neural inference, offline multi-frame refinement, optional audio-visual hit fusion/scoring (`enable_scoring=False` by default, opt-in via `--enable-scoring`), and hardware-accelerated annotated rendering with flushed `[1/6]`–`[6/6]` stage/FPS/ETA logging:
 
 ```mermaid
 flowchart TD
@@ -26,7 +26,7 @@ flowchart TD
     TR --> RF["refine_player_tracks (Viterbi Swap Fix + Gap Interp + Kinematic IRLS)"]
     ST --> SC["clean_shuttle_track (Static/Spike/Orphan Filter + Short-Gap Interp)"]
 
-    RF --> HF["detect_hits (Shuttle Reversal + Wrist/BBox Proximity + Audio Match)"]
+    RF -->|"enable_scoring=True"| HF["detect_hits (Shuttle Reversal + Wrist/BBox Proximity + Audio Match)"]
     SC --> HF
     A --> HF
     C --> HF
@@ -34,6 +34,8 @@ flowchart TD
     HF --> FSM["segment_rallies + estimate_shot_speed_3d (RK4 3D Drag Solver)"]
     FSM --> SCR["score_rallies (Landing Classification + BWF Next-Server Cross-Check)"]
     SCR --> OUT["match_analysis.json / rallies.csv / shots.csv / annotated.mp4"]
+    RF --> OUT
+    SC --> OUT
 ```
 
 ---
@@ -81,10 +83,11 @@ Player tracking splits into **two-scale court-guided detection** (`detector.py`)
 ### 3.2 Shoe-Sole Projection & Occlusion Handling (`src/goodminton/players/slot_tracker.py`)
 - **Why shoe soles (`bbox y2`), not pose ankles**: Pose ankles sit ~14 px above shoe soles on far players (~`+0.96 m` depth shift) and toggle near the confidence threshold frame-to-frame. `_project_detection_court_xy` projects bottom-center `(x_mid, y2)` directly onto `Z = 0.0` (while retaining `keypoints_xyc` for `_estimate_wrist_height`), eliminating ankle-toggle depth jumps.
 - **Per-Slot Height Calibration (`height_m_ema`)**: Unoccluded high-confidence detections (`conf >= 0.55`, no foreground overlap) estimate each player's physical height in meters via `pixel_to_height_at_xy`, smoothed into `slot.height_m_ema` (`[1.40, 1.95] m`, default `1.70 m`).
-- **Distinguishing True Leg Occlusion from Bending / Unoccluded Overlap**:
+- **Distinguishing True Leg Occlusion from Bending / Progressive Drift**:
   - `_classify_bottom_occlusion` handles uninitialized / raw detections by comparing height strictly against the perspective-expected height `h_exp(cal, cx, cy)` for cross-net overlaps (`det_h < 0.72 * h_exp`) and waist/torso truncations for same-side overlaps (`det_h < 0.74 * h_exp` or `det_h < 0.56 * fg_h and y2 <= fy1 + 0.62 * fg_h`), avoiding false triggers simply because a foreground Near player is taller in pixels.
-  - For initialized slots, `_is_slot_bottom_occluded` triggers only when feet are clipped by a frame border (`bh < 0.76 * h_exp_slot`) OR when a closer box overlaps the bottom edge **and** the bottom edge jumps upward (`y2 < y2_pred - 6.0 px`) with shortened height (`bh < 0.84 * h_exp_slot`). When a player merely bends down (`y1` drops while `y2` stays on the floor near `y2_pred`) or stands unoccluded behind someone, foot projection remains active.
-  - Instead of extrapolating `y1 + bbox_size_ema[1]` from stale pixel heights, leg-occluded initialized matches project horizontal `X` at `(x_mid, y2_pred)`, hold `Y` at `slot.xy[1]`, record the slot in `depth_unreliable` for offline smoothing, and freeze `bbox_size_ema`, `height_m_ema`, and appearance histograms.
+  - Each `_SlotState` maintains clean pre-overlap anchors (`last_unoverlapped_xy`, `last_unoverlapped_y2`, `last_unoverlapped_h`) updated only when `not fg_bottom_overlap`.
+  - For initialized slots, `_is_slot_bottom_occluded` checks `ref_y2 = max(y2_pred, last_unoverlapped_y2)` and `ref_h = max(h_exp_ref, last_unoverlapped_h)`. It triggers on image-edge clipping (`bh < 0.76 * h_exp_slot`), same-side waist/torso truncation (`y2 < ref_y2 - 5.0`), OR foreground bottom overlap when any of three guards fires: (1) progressive upward foot shift (`y2 < ref_y2 - 5.0` and `bh < 0.94 * ref_h`), (2) severe height cut (`bh < 0.72 * h_exp_ref`), or (3) raw foot projection pushed past the far baseline (`raw_xy[1] > COURT_LENGTH_M + 0.35` when previously in-bounds). This stops slow 3–4 px/frame "boiling-frog" leg-occlusion drift behind a teammate without false-triggering when a player bends down with steady `y2` or stands unoccluded behind someone.
+  - Instead of extrapolating `y1 + bbox_size_ema[1]` from stale pixel heights, leg-occluded initialized matches project horizontal `X` at `(x_mid, y2_pred)`, hold `Y` at `slot.xy[1]`, record the slot in `depth_unreliable` for offline smoothing, and freeze `bbox_size_ema`, `height_m_ema`, `last_unoverlapped_*`, and appearance histograms.
 
 ### 3.3 60-D Chromatic + Achromatic Appearance Re-ID
 - `extract_appearance_descriptor`: Masks green court/curtain pixels (`H ∈ [35, 98]`, `S ≥ 35`) across two torso crops—**upper jersey** (`y ∈ [0.14, 0.48] bh`, `x ∈ [0.08, 0.92] bw`) and **lower shorts** (`y ∈ [0.48, 0.78] bh`, `x ∈ [0.15, 0.85] bw`). Each zone encodes a **30-D normalized histogram**:
@@ -113,7 +116,7 @@ flowchart LR
 3. **Perspective-Calibrated IRLS Kinematic Smoother (`smooth_player_trajectories` / `_kinematic_smooth_2d`)**:
    - Computes per-frame anisotropic measurement sigmas `(sx, sy)` from finite-difference camera ray derivatives `(sigma_px * |dX/du|, sigma_px * |dY/dv|)` (`sx ∈ [0.035, 0.35] m`, `sy ∈ [0.045, 0.70] m`, with `sigma_px = 3.5`).
    - Downweights unreliable observations: interior `is_occluded` gaps (`0.0`, boundary holds `0.02`), `depth_unreliable` leg-occlusion frames (`qy *= 0.02`, `qx *= 0.7`), low-confidence frames (`conf < 0.55`), and rolling-median upward `y2` leg-cut spikes (`bh < 0.80 * med_h` and `y2 < med_y2 - 7 px`).
-   - Solves a banded sparse MAP system minimizing weighted data residuals + acceleration energy `||D2 x||^2 / sigma_acc^2` (`sigma_acc = 6.5 m/s^2`) across 6 IRLS iterations (3 Huber + 3 Cauchy) to flatten multi-frame Far-court depth yo-yos while preserving genuine sprints with zero phase lag.
+   - Solves a banded sparse MAP system minimizing weighted data residuals + acceleration energy `||D2 x||^2 / sigma_acc^2` (`sigma_acc = 6.5 m/s^2`) + occluded-edge tension `l_occ_tension` (`w_tension = 2.5^2 / sigma_acc^2` across edges touching `is_occluded` frames) across 6 IRLS iterations (3 Huber + 3 Cauchy). This flattens multi-frame Far-court depth yo-yos and prevents parabolic overshoot across long interior occlusion gaps while preserving genuine sprints with zero phase lag.
    - Applies an adaptive coupled 2D velocity ceiling (`max_speed_mps = 6.0 m/s`) via iterative gradient penalties so reconstructed human speeds cannot spike unrealistically.
    - Smooths `bbox_xyxy` via a `7`-frame Hampel (`18 px`) + `5`-frame `savgol_filter` pass, clamps court coordinates to runoff bounds, and recomputes `speed_mps` by 5-frame central differences (clamped to `max_speed_mps`, `0.0` for stationary holds).
 
@@ -140,6 +143,8 @@ flowchart LR
 
 ## 5. Hit Detection, 3D Speed, Rally FSM & Scoring
 
+> **Note**: This stage is **disabled by default** (`enable_scoring = False` / `--disable-scoring`) because automatic rally endpoint attribution is still experimental. When disabled, `run_analysis` skips 48 kHz audio extraction, `detect_hits`, `segment_rallies`, and `score_rallies` (leaving `rallies=[]`, `points=[]`, `rally_count=0`) and hides the top score HUD banner during rendering. Pass `--enable-scoring` to turn all of Section 5 and the HUD back on.
+
 - **Acoustic Onset Detection (`src/goodminton/video/audio.py`)**: Extracts `48 kHz` mono PCM via `ffmpeg`, applies a 4th-order `1.5–8 kHz` Butterworth bandpass (`sosfiltfilt`), computes `15 ms`-window RMS (`5 ms` hop) + positive flux (`0.5 * rms + 1.5 * diff`), and detects peaks above a `0.6 s` local median + MAD SNR floor (`min_gap_s=0.22`, `prominence_sigma=2.5`) with a global noise floor and `15 ms` edge guard.
 - **Audio-Visual Hit Fusion (`src/goodminton/physics/hits.py`)**: `detect_hits` identifies shuttle velocity inflections (`angle > 34°` or `vy` reversal `> 140 px/s`), matches nearest players (weighting visible wrists by `0.85×`), fuses audio onsets within `±0.14 s` (`+0.35` confidence boost or player-nearby audio recovery within `140 px` and `±2` frames), deduplicates within `0.25 s`, keeps audio-matched or high-confidence (`>= 0.62`) hits, and estimates `hit_pos_3d` by blending shuttle ray height (`65%`) with wrist height (`35%`).
 - **3D Aerodynamic Speed Solver (`src/goodminton/physics/speed_3d.py`)**: Fits `[x0, y0, z0, vx0, vy0, vz0]` of an RK4 quadratic aerodynamic drag trajectory (`a = [0, 0, -9.81] - (g / v_terminal^2) * |v| * v`, `v_terminal=6.7 m/s`) against observed shuttle `(u, v)` pixels and soft 3D start/end priors via `scipy.optimize.least_squares` (`soft_l1`, `tier2_drag3d`). Falls back to chord distance over shot duration (`tier1_avg`) if fewer than `4` observations exist or reprojection RMS `>= 60 px`.
@@ -149,13 +154,27 @@ flowchart LR
 
 ---
 
-## 6. Key Configuration Defaults (`src/goodminton/core/config.py`)
+## 6. Annotated Rendering & CLI Progress Logging
+
+- **Subtle Court & Player Overlays (`src/goodminton/calibration/geometry.py`, `src/goodminton/viz/renderer.py`)**:
+  - `draw_court_overlay` pre-samples static court/net polylines once before encoding and blends `1 px` court and net lines onto the frame at `court_overlay_alpha = 0.18` (override with `--court-alpha 0.0..1.0`; `0.0` hides overlay lines cleanly).
+  - Player outer bounding boxes (`1 px` solid or dashed when `is_occluded`) are drawn onto an overlay layer blended at `32%` opacity so the match stays clearly visible, while compact outlined labels (`fontScale=0.48`) are drawn cleanly on top.
+- **Custom Player Names & Named Minimap**:
+  - `player_names` maps internal slots to display names (defaults: `Near-1 -> Long`, `Near-2 -> Tung`, `Far-1 -> Tien`, `Far-2 -> Vu`; configurable via `--near1`, `--near2`, `--far1`, `--far2`) and is stored on `MatchAnalysis.player_names`.
+  - `_draw_minimap` softly clamps player dots within `[x0 - 4, x0 + map_w + 4]` and `[y0 - 4, y0 + map_h + 4]` and places shadowed display names next to each dot using collision avoidance (`below / above / right / left`) clamped inside the minimap bounds. When `enable_scoring=False`, the top score HUD is omitted and the minimap sits at `top_y = 24`.
+- **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
+  - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
+
+---
+
+## 7. Key Configuration Defaults (`src/goodminton/core/config.py`)
 
 | Subsystem | Parameter | Default | Role |
 | :--- | :--- | :--- | :--- |
 | Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + COCO keypoints |
 | Player Detector | `player_imgsz` / `player_far_imgsz` | `960` / `960` | Resolution for court & zoomed far crops |
 | Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size |
+| Slot Tracker | `player_names` | `Long / Tung / Tien / Vu` | Display names for `Near-1/2`, `Far-1/2` |
 | Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `1.4` / `2.0` | On-court inclusion margin beyond lines (m) |
 | Slot Tracker | `player_max_occlusion_frames` | `90` | Max gap (frames) for offline interpolation |
 | Slot Tracker | `player_max_speed_mps` | `6.0` | Human velocity ceiling in kinematic smoother |
@@ -163,6 +182,8 @@ flowchart LR
 | Slot Tracker | `player_hampel_window` / `player_smooth_window` | `7` / `9` | BBox despiking & config smoothing window |
 | Shuttle Tracker | `tracknet_preprocess` | `native_16x9` | Portrait-safe 3-band crop mode |
 | Shuttle Tracker | `tracknet_conf_threshold` | `0.35` | Heatmap peak confidence threshold |
+| Physics & FSM | `enable_scoring` | `False` | Enable audio hits, rallies & score HUD (`--enable-scoring`) |
 | Physics & FSM | `shuttle_terminal_velocity_mps` | `6.7` | Badminton shuttle aerodynamic terminal speed |
 | Physics & FSM | `rally_gap_end_s` / `rally_min_hits` | `2.2` / `2` | Inter-hit timeout & minimum rally size |
 | Rendering | `video_encoder` | `auto` | Prefers `h264_videotoolbox`, fallback `libx264` |
+| Rendering | `court_overlay_alpha` | `0.18` | Court & net wireframe opacity (`--court-alpha`) |
