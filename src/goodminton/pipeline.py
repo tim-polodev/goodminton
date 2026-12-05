@@ -64,14 +64,19 @@ def run_analysis(
 
     meta = probe_video(vpath)
     fps = meta.fps if meta.fps > 0 else 30.0
+    use_sample_fps = cfg.sample_fps is not None and cfg.sample_fps > 0 and cfg.sample_fps < fps
+    eff_fps = float(cfg.sample_fps) if use_sample_fps and cfg.sample_fps is not None else fps
     if duration_s is not None:
-        total_frames = max(1, int(round(duration_s * fps)))
+        total_frames = max(1, int(round(duration_s * eff_fps)))
     elif start_s > 0.0:
-        total_frames = max(1, int(round(max(0.0, meta.duration_s - start_s) * fps)))
+        total_frames = max(1, int(round(max(0.0, meta.duration_s - start_s) * eff_fps)))
+    elif use_sample_fps:
+        total_frames = max(1, int(round(meta.duration_s * eff_fps)))
     else:
-        total_frames = max(1, meta.nb_frames or int(round(meta.duration_s * fps)))
+        total_frames = max(1, meta.nb_frames or int(round(meta.duration_s * eff_fps)))
+    fps_label = f"{fps:.2f} fps -> {eff_fps:.2f} fps" if use_sample_fps else f"{fps:.2f} fps"
     _log(
-        f"[1/6] Probing video: {vpath.name} ({meta.width}x{meta.height} @ {fps:.2f} fps, "
+        f"[1/6] Probing video: {vpath.name} ({meta.width}x{meta.height} @ {fps_label}, "
         f"{_fmt_duration(meta.duration_s)}, ~{total_frames} frames)",
         verbose,
     )
@@ -128,6 +133,15 @@ def run_analysis(
     # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
     eff_device = resolve_torch_device(cfg.device)
     use_pose = bool(cfg.enable_pose)
+    if use_sample_fps:
+        max_occ_frames = max(12, int(round(cfg.player_max_occlusion_frames * (eff_fps / 30.0))))
+        smooth_win = max(3, int(round(cfg.player_smooth_window * (eff_fps / 30.0))) | 1)
+        hampel_win = max(3, int(round(cfg.player_hampel_window * (eff_fps / 30.0))) | 1)
+    else:
+        max_occ_frames = cfg.player_max_occlusion_frames
+        smooth_win = cfg.player_smooth_window
+        hampel_win = cfg.player_hampel_window
+
     p_det: PlayerDetectorBackend = player_detector or YoloPosePlayerDetector(
         det_model_name=cfg.yolo_det_model,
         model_name=cfg.yolo_model,
@@ -139,13 +153,15 @@ def run_analysis(
         runoff_x_m=cfg.court_runoff_x_m,
         runoff_y_m=cfg.court_runoff_y_m,
         max_per_side=cfg.max_players_per_side,
-        max_occlusion_frames=cfg.player_max_occlusion_frames,
+        max_occlusion_frames=max_occ_frames,
         model_cache_dir=cfg.model_cache_dir,
         enable_pose=use_pose,
     )
 
     if shuttle_tracker is not None:
-        s_trk = shuttle_tracker
+        s_trk: ShuttleTrackerBackend | None = shuttle_tracker
+    elif cfg.shuttle_backend == "none":
+        s_trk = None
     elif cfg.shuttle_backend == "motion":
         s_trk = MotionBlobShuttleTracker()
     else:
@@ -157,12 +173,12 @@ def run_analysis(
         )
 
     use_batch_players = hasattr(p_det, "detect_batch")
-    use_chunk_shuttle = hasattr(s_trk, "process_frames_chunk")
+    use_chunk_shuttle = s_trk is not None and hasattr(s_trk, "process_frames_chunk")
     if use_chunk_shuttle and hasattr(s_trk, "reset_stream"):
-        s_trk.reset_stream()
+        s_trk.reset_stream()  # type: ignore[union-attr]
 
-    tn_provider = "n/a"
-    if hasattr(s_trk, "ensure_ready"):
+    tn_provider = "disabled" if s_trk is None else "n/a"
+    if s_trk is not None and hasattr(s_trk, "ensure_ready"):
         try:
             tn_provider = str(s_trk.ensure_ready())
         except Exception:
@@ -239,7 +255,9 @@ def run_analysis(
             )
             last_track_log = now
 
-    with VideoReader(vpath, start_s=start_s, duration_s=duration_s, metadata=meta) as reader:
+    with VideoReader(
+        vpath, start_s=start_s, duration_s=duration_s, metadata=meta, sample_fps=cfg.sample_fps
+    ) as reader:
         for f_idx, ts, frame in reader:
             buf_frames.append(frame)
             buf_idx.append(f_idx)
@@ -277,38 +295,41 @@ def run_analysis(
         calibration=cal,
         frame_hists=frame_hists,
         team_anchors=team_anchors,
-        max_gap_frames=cfg.player_max_occlusion_frames,
+        max_gap_frames=max_occ_frames,
         runoff_x_m=cfg.court_runoff_x_m,
         runoff_y_m=cfg.court_runoff_y_m,
-        smooth_window=cfg.player_smooth_window,
-        hampel_window=cfg.player_hampel_window,
+        smooth_window=smooth_win,
+        hampel_window=hampel_win,
         frame_depth_unreliable=frame_depth_unreliable,
         max_speed_mps=cfg.player_max_speed_mps,
         kinematic_sigma_px=cfg.player_kinematic_sigma_px,
         kinematic_sigma_acc=cfg.player_kinematic_sigma_acc,
     )
 
-    if not use_chunk_shuttle:
-        raw_shuttle = s_trk.track_video(
-            vpath,
-            metadata=meta,
-            median_bg_bgr=median_bg,
-            calibration=cal,
-            start_s=start_s,
-            duration_s=duration_s,
+    if s_trk is None:
+        shuttle_track = []
+    else:
+        if not use_chunk_shuttle:
+            raw_shuttle = s_trk.track_video(
+                vpath,
+                metadata=meta,
+                median_bg_bgr=median_bg,
+                calibration=cal,
+                start_s=start_s,
+                duration_s=duration_s,
+            )
+        shuttle_track = clean_shuttle_track(
+            raw_shuttle,
+            frame_players=frame_players,
+            min_conf=cfg.tracknet_conf_threshold,
+            audio_hits=audio_hits,
         )
-    shuttle_track = clean_shuttle_track(
-        raw_shuttle,
-        frame_players=frame_players,
-        min_conf=cfg.tracknet_conf_threshold,
-        audio_hits=audio_hits,
-    )
-    shuttle_track = reconstruct_shuttle_3d_track(
-        shuttle_track,
-        frame_players,
-        cal,
-        v_terminal=cfg.shuttle_terminal_velocity_mps,
-    )
+        shuttle_track = reconstruct_shuttle_3d_track(
+            shuttle_track,
+            frame_players,
+            cal,
+            v_terminal=cfg.shuttle_terminal_velocity_mps,
+        )
     _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
     # 4. Hit detection, 3D speed, rally FSM & scoring (optional)
@@ -384,6 +405,7 @@ def run_analysis(
             analysis,
             heatmap_path,
             player_names=cfg.player_names,
+            video_path=vpath,
         )
         _log(f"  [Heatmap] Saved court movement heatmap -> {heatmap_path}", verbose)
     if render_video:

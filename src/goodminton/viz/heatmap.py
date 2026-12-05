@@ -15,7 +15,9 @@ from goodminton.calibration.court_model import (
     NET_Y_M,
 )
 from goodminton.core.types import MatchAnalysis
-from goodminton.viz.renderer import _SLOT_COLORS, _display_name
+from goodminton.players.slot_tracker import _bbox_iou
+from goodminton.video.reader import probe_video, read_frame_at
+from goodminton.viz.renderer import _SLOT_COLORS
 
 MARGIN_X_M = 0.80
 MARGIN_Y_M = 1.00
@@ -120,6 +122,121 @@ def _fit_text(
     return scale, tw, th
 
 
+def _resize_thumb_fit(crop_bgr: np.ndarray, max_w: int, max_h: int) -> np.ndarray:
+    """Resize a BGR crop preserving aspect ratio to fit inside (max_w, max_h)."""
+    ch, cw = crop_bgr.shape[:2]
+    if ch <= 0 or cw <= 0 or max_w <= 0 or max_h <= 0:
+        return crop_bgr
+    scale = min(max_w / cw, max_h / ch)
+    nw = max(1, int(round(cw * scale)))
+    nh = max(1, int(round(ch * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+    return cv2.resize(crop_bgr, (nw, nh), interpolation=interp)
+
+
+def extract_player_thumbnails(
+    analysis: MatchAnalysis,
+    video_path: str | Path | None = None,
+    max_candidates_per_slot: int = 3,
+) -> dict[str, np.ndarray]:
+    """Extract sharp, unoccluded BGR crop thumbnails for each player slot from the source video."""
+    vpath = Path(video_path) if video_path is not None else Path(analysis.video.path)
+    if not vpath.exists():
+        return {}
+    try:
+        meta = probe_video(vpath)
+    except Exception:
+        return {}
+
+    scored_by_slot: dict[str, list[tuple[float, float, tuple[float, float, float, float]]]] = {
+        slot: [] for slot in _SLOT_ORDER
+    }
+    for fp in analysis.frame_players:
+        for p in fp.players:
+            if p.slot_label not in scored_by_slot or p.is_occluded:
+                continue
+            x1, y1, x2, y2 = p.bbox_xyxy
+            bw = x2 - x1
+            bh = y2 - y1
+            if bw < 10.0 or bh < 20.0:
+                continue
+
+            max_iou = max(
+                (
+                    _bbox_iou(p.bbox_xyxy, other.bbox_xyxy)
+                    for other in fp.players
+                    if other is not p
+                ),
+                default=0.0,
+            )
+            score = 1.5 * float(p.confidence) + 0.35 * float(np.log1p(bw * bh))
+            score -= 3.0 * max_iou
+            score -= 0.25 * min(float(p.speed_mps), 4.0)
+            if x1 < 8.0 or y1 < 8.0 or x2 > meta.width - 8.0 or y2 > meta.height - 8.0:
+                score -= 1.5
+            aspect = bh / bw
+            if 1.4 <= aspect <= 3.4:
+                score += 0.4
+            kps = p.keypoints_xyc
+            if len(kps) > 12 and all(kps[idx][2] > 0.4 for idx in (5, 6, 11, 12)):
+                score += 0.5
+
+            scored_by_slot[p.slot_label].append((score, float(fp.timestamp_s), p.bbox_xyxy))
+
+    chosen_cands: dict[str, list[tuple[float, float, tuple[float, float, float, float]]]] = {}
+    for slot, cands in scored_by_slot.items():
+        if not cands:
+            continue
+        cands.sort(key=lambda item: item[0], reverse=True)
+        picked: list[tuple[float, float, tuple[float, float, float, float]]] = []
+        for cand in cands:
+            if all(abs(cand[1] - prev[1]) >= 2.0 for prev in picked):
+                picked.append(cand)
+                if len(picked) >= max_candidates_per_slot:
+                    break
+        chosen_cands[slot] = picked
+
+    frame_cache: dict[float, np.ndarray | None] = {}
+    thumbnails: dict[str, np.ndarray] = {}
+    for slot, cands in chosen_cands.items():
+        best_rank = -float("inf")
+        best_crop: np.ndarray | None = None
+        for score, ts, bbox in cands:
+            ts_key = round(ts, 2)
+            if ts_key not in frame_cache:
+                try:
+                    frame_cache[ts_key] = read_frame_at(vpath, ts, metadata=meta)
+                except Exception:
+                    frame_cache[ts_key] = None
+            frame = frame_cache[ts_key]
+            if frame is None:
+                continue
+
+            fh, fw = frame.shape[:2]
+            x1, y1, x2, y2 = bbox
+            bw = x2 - x1
+            bh = y2 - y1
+            cx0 = max(0, int(round(x1 - 0.12 * bw)))
+            cx1 = min(fw, int(round(x2 + 0.12 * bw)))
+            cy0 = max(0, int(round(y1 - 0.10 * bh)))
+            cy1 = min(fh, int(round(y2 + 0.06 * bh)))
+            if cx1 <= cx0 + 4 or cy1 <= cy0 + 4:
+                continue
+
+            crop = frame[cy0:cy1, cx0:cx1].copy()
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            rank = float(np.log1p(max(0.0, sharpness))) * 0.4 + score
+            if rank > best_rank:
+                best_rank = rank
+                best_crop = crop
+
+        if best_crop is not None:
+            thumbnails[slot] = best_crop
+
+    return thumbnails
+
+
 def _render_court_panel(
     points_xy_w: list[tuple[float, float, float]],
     panel_w: int = 280,
@@ -130,38 +247,73 @@ def _render_court_panel(
     accent_bgr: tuple[int, int, int] | None = None,
     sigma_m: float = 0.42,
     draw_centroid: bool = False,
+    player_image: np.ndarray | None = None,
+    header_h: int | None = None,
 ) -> np.ndarray:
     """Render one card containing header, BWF court heatmap canvas, and footer stats."""
     pad_x = 12
-    header_h = 52
+    eff_header_h = 52 if header_h is None else header_h
     footer_h = 50
     card_w = panel_w + 2 * pad_x
-    card_h = header_h + panel_h + footer_h
+    card_h = eff_header_h + panel_h + footer_h
 
     card = np.full((card_h, card_w, 3), (18, 24, 30), dtype=np.uint8)
     cv2.rectangle(card, (0, 0), (card_w - 1, card_h - 1), (42, 54, 68), 1)
 
     # Header
     font = cv2.FONT_HERSHEY_SIMPLEX
-    text_x = pad_x + 4
-    if accent_bgr is not None:
-        dot_cx = pad_x + 10
-        dot_cy = header_h // 2
-        cv2.circle(card, (dot_cx, dot_cy), 6, accent_bgr, -1, cv2.LINE_AA)
-        cv2.circle(card, (dot_cx, dot_cy), 6, (245, 248, 250), 1, cv2.LINE_AA)
-        text_x = dot_cx + 14
+    border_col = accent_bgr if accent_bgr is not None else (180, 195, 210)
+    if player_image is not None:
+        max_th = max(24, eff_header_h - 16)
+        max_tw = max(24, int(max_th * 0.90))
+        thumb = _resize_thumb_fit(player_image, max_tw, max_th)
+        th_img, tw_img = thumb.shape[:2]
+        ty = (eff_header_h - th_img) // 2
+        if not title:
+            tx = (card_w - tw_img) // 2
+        else:
+            tx = pad_x + 4
+        card[ty : ty + th_img, tx : tx + tw_img] = thumb
+        cv2.rectangle(card, (tx - 1, ty - 1), (tx + tw_img, ty + th_img), (235, 242, 248), 1)
+        cv2.rectangle(card, (tx - 2, ty - 2), (tx + tw_img + 1, ty + th_img + 1), border_col, 2)
 
-    title_scale, _, th = _fit_text(title, card_w - text_x - pad_x, font, start_scale=0.62, thickness=2)
-    cv2.putText(
-        card,
-        title,
-        (text_x, (header_h + th) // 2),
-        font,
-        title_scale,
-        (240, 246, 252),
-        2,
-        cv2.LINE_AA,
-    )
+        if title:
+            text_x = tx + tw_img + 12
+            max_text_w = max(40, card_w - text_x - pad_x)
+            title_scale, _, th = _fit_text(title, max_text_w, font, start_scale=0.62, thickness=2)
+            cv2.putText(
+                card,
+                title,
+                (text_x, (eff_header_h + th) // 2),
+                font,
+                title_scale,
+                (240, 246, 252),
+                2,
+                cv2.LINE_AA,
+            )
+    else:
+        text_x = pad_x + 4
+        if accent_bgr is not None:
+            dot_cx = pad_x + 10
+            dot_cy = eff_header_h // 2
+            cv2.circle(card, (dot_cx, dot_cy), 6, accent_bgr, -1, cv2.LINE_AA)
+            cv2.circle(card, (dot_cx, dot_cy), 6, (245, 248, 250), 1, cv2.LINE_AA)
+            text_x = dot_cx + 14
+
+        if title:
+            title_scale, _, th = _fit_text(
+                title, card_w - text_x - pad_x, font, start_scale=0.62, thickness=2
+            )
+            cv2.putText(
+                card,
+                title,
+                (text_x, (eff_header_h + th) // 2),
+                font,
+                title_scale,
+                (240, 246, 252),
+                2,
+                cv2.LINE_AA,
+            )
 
     # Court canvas
     court = np.full((panel_h, panel_w, 3), (22, 42, 34), dtype=np.uint8)
@@ -235,17 +387,17 @@ def _render_court_panel(
             cv2.LINE_AA,
         )
 
-    card[header_h : header_h + panel_h, pad_x : pad_x + panel_w] = court
+    card[eff_header_h : eff_header_h + panel_h, pad_x : pad_x + panel_w] = court
     cv2.rectangle(
         card,
-        (pad_x - 1, header_h - 1),
-        (pad_x + panel_w, header_h + panel_h),
+        (pad_x - 1, eff_header_h - 1),
+        (pad_x + panel_w, eff_header_h + panel_h),
         (55, 70, 84),
         1,
     )
 
     # Two-line footer stats
-    foot_y0 = header_h + panel_h
+    foot_y0 = eff_header_h + panel_h
     if subtitle_top:
         s1, _, _ = _fit_text(subtitle_top, card_w - 2 * pad_x, font, start_scale=0.45, thickness=1)
         cv2.putText(
@@ -285,18 +437,42 @@ def _draw_colorbar(canvas: np.ndarray, x0: int, y0: int, bar_w: int = 180, bar_h
     cv2.putText(canvas, "High", (x0 + bar_w + 8, y0 + bar_h - 2), font, 0.42, (185, 198, 210), 1, cv2.LINE_AA)
 
 
+def _slot_card_title(
+    slot: str,
+    names: dict[str, str] | None,
+    has_image: bool,
+) -> str:
+    """Resolve card header text: show user-supplied name if provided, else omit when image exists."""
+    user_name = (names.get(slot) or "").strip() if names else ""
+    if user_name:
+        if has_image or user_name == slot:
+            return user_name
+        return f"{user_name} ({slot})"
+    return "" if has_image else slot
+
+
 def render_player_heatmap(
     analysis: MatchAnalysis,
     output_path: str | Path,
     player_names: dict[str, str] | None = None,
     sigma_m: float = 0.42,
     split_players: bool = False,
+    video_path: str | Path | None = None,
+    player_images: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Path]:
     """Render a 5-panel BWF court movement heatmap PNG (and optional per-player splits)."""
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     names = player_names if player_names is not None else analysis.player_names
+    thumbs = (
+        extract_player_thumbnails(analysis, video_path=video_path)
+        if player_images is None
+        else player_images
+    )
+    card_header_h = 116 if thumbs else 52
+    split_header_h = 152 if thumbs else 52
+
     points_by_slot: dict[str, list[tuple[float, float, float]]] = {s: [] for s in _SLOT_ORDER}
     all_points: list[tuple[float, float, float]] = []
 
@@ -329,12 +505,13 @@ def render_player_heatmap(
             accent_bgr=(56, 189, 248),
             sigma_m=sigma_m,
             draw_centroid=False,
+            header_h=card_header_h,
         )
     )
 
     for slot in _SLOT_ORDER:
-        disp = _display_name(slot, names)
-        title = f"{disp} ({slot})" if disp != slot else slot
+        img = thumbs.get(slot)
+        title = _slot_card_title(slot, names, has_image=img is not None)
         st = stats.get(slot)
         if st:
             sub1 = f"Dist: {st['distance_m']:.1f} m"
@@ -353,6 +530,8 @@ def render_player_heatmap(
                 accent_bgr=_SLOT_COLORS.get(slot, (200, 200, 200)),
                 sigma_m=sigma_m,
                 draw_centroid=True,
+                player_image=img,
+                header_h=card_header_h,
             )
         )
 
@@ -411,14 +590,15 @@ def render_player_heatmap(
             accent_bgr=(56, 189, 248),
             sigma_m=sigma_m,
             draw_centroid=False,
+            header_h=split_header_h,
         )
         cv2.imwrite(str(all_path), all_panel)
         outputs["all"] = all_path
 
         for slot in _SLOT_ORDER:
             slug = slot.lower().replace("-", "_")
-            disp = _display_name(slot, names)
-            title = f"{disp} ({slot})" if disp != slot else slot
+            img = thumbs.get(slot)
+            title = _slot_card_title(slot, names, has_image=img is not None)
             st = stats.get(slot)
             sub1 = f"Dist: {st['distance_m']:.1f} m" if st else "Dist: 0.0 m"
             sub2 = (
@@ -437,6 +617,8 @@ def render_player_heatmap(
                 accent_bgr=_SLOT_COLORS.get(slot, (200, 200, 200)),
                 sigma_m=sigma_m,
                 draw_centroid=True,
+                player_image=img,
+                header_h=split_header_h,
             )
             cv2.imwrite(str(slot_path), panel)
             outputs[slot] = slot_path

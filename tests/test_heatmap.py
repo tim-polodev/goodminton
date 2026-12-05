@@ -141,3 +141,56 @@ def test_heatmap_cli_generates_png_from_json(tmp_path: Path) -> None:
     assert out_png.exists()
     img = cv2.imread(str(out_png))
     assert img is not None and img.shape[1] >= 1400
+
+
+def test_render_player_heatmap_with_player_images_hides_names_when_unset(tmp_path: Path) -> None:
+    analysis = _make_sample_analysis()
+    analysis.player_names = {}
+    crops = {
+        "Near-1": np.full((80, 50, 3), (20, 40, 220), dtype=np.uint8),
+        "Near-2": np.full((80, 50, 3), (30, 210, 40), dtype=np.uint8),
+        "Far-1": np.full((80, 50, 3), (220, 140, 30), dtype=np.uint8),
+        "Far-2": np.full((80, 50, 3), (200, 40, 200), dtype=np.uint8),
+    }
+    no_name_png = tmp_path / "heatmap_no_names.png"
+    with_name_png = tmp_path / "heatmap_with_names.png"
+
+    render_player_heatmap(analysis, no_name_png, player_images=crops)
+    render_player_heatmap(
+        analysis,
+        with_name_png,
+        player_names={"Near-1": "Alice"},
+        player_images=crops,
+    )
+
+    img_no_name = cv2.imread(str(no_name_png))
+    img_with_name = cv2.imread(str(with_name_png))
+    assert img_no_name is not None and img_with_name is not None
+    # Taller card header (116 px vs 52 px) when thumbnails are present
+    assert img_no_name.shape[0] >= 750
+    assert img_no_name.shape == img_with_name.shape
+
+    # Header band differs where "Alice" text is drawn next to Near-1 thumbnail
+    header_no = img_no_name[90:206, :]
+    header_yes = img_with_name[90:206, :]
+    assert int(np.count_nonzero(np.any(header_no != header_yes, axis=2))) > 80
+
+    # Verify distinct crop colors are actually rendered inside the header band
+    assert np.any((header_no[:, :, 2] > 200) & (header_no[:, :, 0] < 40))
+
+
+def test_heatmap_cli_no_names_flag(tmp_path: Path) -> None:
+    analysis = _make_sample_analysis()
+    json_path = tmp_path / "match_analysis.json"
+    json_path.write_text(analysis.model_dump_json(), encoding="utf-8")
+    out_png = tmp_path / "cli_no_names.png"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        ["heatmap", str(json_path), "--no-names", "-o", str(out_png)],
+    )
+    assert res.exit_code == 0, res.output
+    assert out_png.exists()
+    img = cv2.imread(str(out_png))
+    assert img is not None and img.shape[1] >= 1400

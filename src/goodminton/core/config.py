@@ -51,17 +51,13 @@ class PipelineConfig(BaseModel):
     player_max_speed_mps: float = 6.0
     player_kinematic_sigma_px: float = 3.5
     player_kinematic_sigma_acc: float = 6.5
-    player_names: dict[str, str] = Field(
-        default_factory=lambda: {
-            "Near-1": "Long",
-            "Near-2": "Tung",
-            "Far-1": "Vu",
-            "Far-2": "Tien",
-        }
-    )
+    player_names: dict[str, str] = Field(default_factory=dict)
+
+    # Video sampling
+    sample_fps: float | None = None
 
     # Shuttle tracking (TrackNetV3 ONNX)
-    shuttle_backend: Literal["tracknetv3", "motion"] = "tracknetv3"
+    shuttle_backend: Literal["tracknetv3", "motion", "none"] = "tracknetv3"
     tracknet_preprocess: Literal["native_16x9", "two_band", "letterbox"] = "native_16x9"
     tracknet_conf_threshold: float = 0.42
     tracknet_batch_stride: int = 8

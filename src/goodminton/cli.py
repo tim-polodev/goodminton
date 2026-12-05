@@ -88,7 +88,13 @@ def analyze(
     start: float = typer.Option(0.0, "--start", help="Optional start offset (s)."),
     duration: Optional[float] = typer.Option(None, "--duration", help="Optional duration (s)."),
     render_video: bool = typer.Option(False, "--render-video", help="Render annotated.mp4."),
-    shuttle_backend: Literal["tracknetv3", "motion"] = typer.Option("tracknetv3", "--shuttle-backend"),
+    shuttle_backend: Literal["tracknetv3", "motion", "none"] = typer.Option("tracknetv3", "--shuttle-backend"),
+    sample_fps: Optional[float] = typer.Option(
+        None,
+        "--sample-fps",
+        min=1.0,
+        help="Optional frame sampling rate (e.g. 5 or 10) for faster player heatmap generation.",
+    ),
     preprocess: Literal["native_16x9", "two_band", "letterbox"] = typer.Option("native_16x9", "--preprocess"),
     encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
     court_alpha: float = typer.Option(
@@ -105,10 +111,10 @@ def analyze(
         min=8,
         help="Frame batch size for YOLO inference (16 for M2/T4, 32 for L4/A100).",
     ),
-    near1: str = typer.Option("Long", "--near1", help="Display name for Near-1 player."),
-    near2: str = typer.Option("Tung", "--near2", help="Display name for Near-2 player."),
-    far1: str = typer.Option("Vu", "--far1", help="Display name for Far-1 player."),
-    far2: str = typer.Option("Tien", "--far2", help="Display name for Far-2 player."),
+    near1: Optional[str] = typer.Option(None, "--near1", help="Optional display name for Near-1 player."),
+    near2: Optional[str] = typer.Option(None, "--near2", help="Optional display name for Near-2 player."),
+    far1: Optional[str] = typer.Option(None, "--far1", help="Optional display name for Far-1 player."),
+    far2: Optional[str] = typer.Option(None, "--far2", help="Optional display name for Far-2 player."),
     enable_scoring: bool = typer.Option(
         False,
         "--enable-scoring/--disable-scoring",
@@ -131,9 +137,15 @@ def analyze(
     ),
 ) -> None:
     """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
+    player_names = {
+        slot: val.strip()
+        for slot, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2))
+        if val is not None and val.strip()
+    }
     cfg = PipelineConfig(
         device=device,
         player_batch_size=batch_size,
+        sample_fps=sample_fps,
         shuttle_backend=shuttle_backend,
         tracknet_preprocess=preprocess,
         video_encoder=encoder,
@@ -142,12 +154,7 @@ def analyze(
         enable_pose=pose,
         show_minimap_shuttle=minimap_shuttle,
         enable_scoring=enable_scoring,
-        player_names={
-            "Near-1": near1,
-            "Near-2": near2,
-            "Far-1": far1,
-            "Far-2": far2,
-        },
+        player_names=player_names,
     )
     analysis = run_analysis(
         video_path=video,
@@ -224,7 +231,7 @@ def render_cmd(
 ) -> None:
     """Re-render annotated.mp4 (and heatmap.png) from an existing match_analysis.json without re-tracking."""
     analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
-    names = dict(analysis.player_names) or dict(PipelineConfig().player_names)
+    names = dict(analysis.player_names)
     for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
         if val is not None:
             names[key] = val
@@ -262,7 +269,7 @@ def render_cmd(
     out_mp4 = output or (analysis_json.parent / "annotated.mp4")
     if heatmap:
         h_out = out_mp4.parent / "heatmap.png"
-        render_player_heatmap(analysis, h_out, player_names=names)
+        render_player_heatmap(analysis, h_out, player_names=names, video_path=video)
         typer.echo(f"Saved heatmap -> {h_out}")
 
     out_path = render_annotated_video(
@@ -290,6 +297,12 @@ def heatmap_cmd(
         "-o",
         help="Output PNG path (default: <json_dir>/heatmap.png).",
     ),
+    video: Optional[Path] = typer.Option(
+        None,
+        "--video",
+        "-v",
+        help="Optional source video path for player crop thumbnails (defaults to video path saved in JSON).",
+    ),
     sigma_m: float = typer.Option(
         0.42,
         "--sigma-m",
@@ -302,6 +315,11 @@ def heatmap_cmd(
         "--split",
         help="Also export individual PNGs for all + each player.",
     ),
+    no_names: bool = typer.Option(
+        False,
+        "--no-names",
+        help="Hide saved player names unless explicitly passed via --near1/--near2/--far1/--far2.",
+    ),
     near1: Optional[str] = typer.Option(None, "--near1", help="Override Near-1 display name."),
     near2: Optional[str] = typer.Option(None, "--near2", help="Override Near-2 display name."),
     far1: Optional[str] = typer.Option(None, "--far1", help="Override Far-1 display name."),
@@ -310,17 +328,18 @@ def heatmap_cmd(
     """Render a BWF court movement heatmap from an existing match_analysis.json."""
     analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
     out_path = output or (analysis_json.parent / "heatmap.png")
-    names = dict(analysis.player_names)
+    names = {} if no_names else dict(analysis.player_names)
     for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
-        if val is not None:
-            names[key] = val
+        if val is not None and val.strip():
+            names[key] = val.strip()
 
     outputs = render_player_heatmap(
         analysis,
         out_path,
-        player_names=names if names else None,
+        player_names=names,
         sigma_m=sigma_m,
         split_players=split,
+        video_path=video,
     )
     for tag, p in outputs.items():
         typer.echo(f"Saved {tag} heatmap -> {p}")

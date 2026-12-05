@@ -101,16 +101,24 @@ class VideoReader:
         start_s: float = 0.0,
         duration_s: float | None = None,
         metadata: VideoMetadata | None = None,
+        sample_fps: float | None = None,
     ) -> None:
         self.path = Path(video_path)
         self.start_s = float(start_s)
         self.duration_s = duration_s
         self.metadata = metadata or probe_video(self.path)
+        self.sample_fps = sample_fps
         self._proc: subprocess.Popen[bytes] | None = None
 
     def __iter__(self) -> Iterator[tuple[int, float, np.ndarray]]:
         w, h = self.metadata.width, self.metadata.height
         frame_bytes = w * h * 3
+
+        fps = self.metadata.fps if self.metadata.fps > 0 else 30.0
+        use_sample_fps = (
+            self.sample_fps is not None and self.sample_fps > 0 and self.sample_fps < fps
+        )
+        eff_fps = float(self.sample_fps) if use_sample_fps and self.sample_fps is not None else fps
 
         cmd = ["ffmpeg", "-v", "error"]
         if self.start_s > 0:
@@ -118,20 +126,21 @@ class VideoReader:
         cmd.extend(["-i", str(self.path)])
         if self.duration_s is not None:
             cmd.extend(["-t", f"{self.duration_s:.6f}"])
+        if use_sample_fps:
+            cmd.extend(["-vf", f"fps={eff_fps:.6f}"])
         cmd.extend(["-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
 
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert self._proc.stdout is not None
 
         idx = 0
-        fps = self.metadata.fps if self.metadata.fps > 0 else 30.0
         try:
             while True:
                 buf = self._proc.stdout.read(frame_bytes)
                 if len(buf) < frame_bytes:
                     break
                 frame = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy()
-                timestamp_s = self.start_s + (idx / fps)
+                timestamp_s = self.start_s + (idx / eff_fps)
                 yield idx, timestamp_s, frame
                 idx += 1
         finally:
