@@ -37,6 +37,7 @@ def solve_calibration(
     image_size: tuple[int, int],
     method: str = "manual",
     optimize_intrinsics: bool = True,
+    focal_scales: tuple[float, ...] | None = None,
 ) -> CalibrationData:
     """Solve camera intrinsics (fx, k1, k2) and extrinsics (rvec, tvec) from BWF keypoints."""
     width, height = image_size
@@ -49,29 +50,50 @@ def solve_calibration(
     obj_pts = np.array([COURT_KEYPOINTS_3D[k] for k in valid_names], dtype=np.float64)
     img_pts = np.array([keypoints_2d[k] for k in valid_names], dtype=np.float64)
 
-    fx_init = 0.72 * max(width, height)
-    K_init = _build_K(fx_init, width, height)
     dist_zero = np.zeros(5, dtype=np.float64)
 
     # Check if all keypoints are coplanar (Z == 0); IPPE is exact for planar PnP
     has_z = bool(np.any(np.abs(obj_pts[:, 2]) > 1e-3))
+    floor_mask = np.abs(obj_pts[:, 2]) <= 1e-3
+    scales = focal_scales if focal_scales is not None else (0.45, 0.55, 0.72, 0.95, 1.2)
 
     # Try multiple focal guesses if initial solvePnP is poorly conditioned
     best_err = float("inf")
     best_state: tuple[float, np.ndarray, np.ndarray] | None = None
-    for scale in (0.55, 0.72, 0.95, 1.2):
+    for scale in scales:
         K_try = _build_K(scale * max(width, height), width, height)
+        cands: list[tuple[np.ndarray, np.ndarray]] = []
         if not has_z:
             # Planar PnP: use IPPE / SQPNP and enforce physically valid camera above floor (Z > 0)
             n_sol, rvecs, tvecs, _ = cv2.solvePnPGeneric(
                 obj_pts, img_pts, K_try, dist_zero, flags=cv2.SOLVEPNP_IPPE
             )
-            cands = [(rvecs[i], tvecs[i]) for i in range(n_sol)]
+            cands.extend((rvecs[i], tvecs[i]) for i in range(n_sol))
         else:
             ok, rvec_try, tvec_try = cv2.solvePnP(
                 obj_pts, img_pts, K_try, dist_zero, flags=cv2.SOLVEPNP_ITERATIVE
             )
-            cands = [(rvec_try, tvec_try)] if ok else []
+            if ok:
+                cands.append((rvec_try, tvec_try))
+            # Nearly-coplanar scenes (many floor pts + 1-2 net-post pts) can fail unconstrained
+            # iterative PnP; seed from planar IPPE on floor keypoints first.
+            if int(np.sum(floor_mask)) >= 4:
+                n_sol, rvecs, tvecs, _ = cv2.solvePnPGeneric(
+                    obj_pts[floor_mask], img_pts[floor_mask], K_try, dist_zero, flags=cv2.SOLVEPNP_IPPE
+                )
+                for i in range(n_sol):
+                    ok2, rvec_ref, tvec_ref = cv2.solvePnP(
+                        obj_pts,
+                        img_pts,
+                        K_try,
+                        dist_zero,
+                        rvec=rvecs[i].copy(),
+                        tvec=tvecs[i].copy(),
+                        useExtrinsicGuess=True,
+                        flags=cv2.SOLVEPNP_ITERATIVE,
+                    )
+                    if ok2:
+                        cands.append((rvec_ref, tvec_ref))
 
         for rvec_try, tvec_try in cands:
             R_try, _ = cv2.Rodrigues(rvec_try)
@@ -96,10 +118,10 @@ def solve_calibration(
             dtype=np.float64,
         )
         lb = np.array(
-            [np.log(0.25 * max(width, height)), -0.8, -0.8, -np.pi * 2, -np.pi * 2, -np.pi * 2, -30.0, -30.0, -30.0]
+            [np.log(0.25 * max(width, height)), -0.65, -0.04, -np.pi * 2, -np.pi * 2, -np.pi * 2, -30.0, -30.0, -30.0]
         )
         ub = np.array(
-            [np.log(3.5 * max(width, height)), 0.8, 0.8, np.pi * 2, np.pi * 2, np.pi * 2, 30.0, 30.0, 50.0]
+            [np.log(3.5 * max(width, height)), 0.35, 0.45, np.pi * 2, np.pi * 2, np.pi * 2, 30.0, 30.0, 50.0]
         )
 
         def residuals(params: np.ndarray) -> np.ndarray:
@@ -111,8 +133,8 @@ def solve_calibration(
             dist = np.array([k1, k2, 0.0, 0.0, 0.0], dtype=np.float64)
             proj, _ = cv2.projectPoints(obj_pts, rv, tv, K, dist)
             diff = (proj.reshape(-1, 2) - img_pts).reshape(-1)
-            # Gentle regularization on k1, k2 so planar cases stay well-behaved
-            reg = np.array([k1 * 4.0, k2 * 8.0], dtype=np.float64)
+            # Gentle regularization on k1, k2 so planar cases stay well-behaved without radial fold-over
+            reg = np.array([k1 * 4.0, k2 * 12.0], dtype=np.float64)
             return np.concatenate([diff, reg])
 
         res = least_squares(residuals, x0, bounds=(lb, ub), loss="soft_l1", f_scale=4.0, max_nfev=300)
