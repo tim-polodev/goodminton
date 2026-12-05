@@ -67,11 +67,12 @@ class _FakeYoloModel:
         return results
 
 
-def test_yolo_detector_skips_pose_and_sets_half_for_cuda(monkeypatch) -> None:
-    det_cuda = YoloPosePlayerDetector(device="cuda", enable_pose=False)
-    assert det_cuda.use_half is True
-    assert YoloPosePlayerDetector(device="mps", enable_pose=False).use_half is False
-    assert YoloPosePlayerDetector(device="cpu", enable_pose=False).use_half is False
+def test_yolo_detector_defaults_to_fp32_and_pose_enabled(monkeypatch) -> None:
+    det_cuda = YoloPosePlayerDetector(device="cuda")
+    assert det_cuda.use_half is False
+    assert det_cuda.enable_pose is True
+    assert YoloPosePlayerDetector(device="mps").use_half is False
+    assert YoloPosePlayerDetector(device="cpu").use_half is False
 
     det_calls: list[dict] = []
     pose_calls: list[dict] = []
@@ -89,6 +90,15 @@ def test_yolo_detector_skips_pose_and_sets_half_for_cuda(monkeypatch) -> None:
 
     assert len(out) == 1
     assert len(out[0]) >= 1
+    assert len(det_calls) == 2
+    assert len(pose_calls) == 1
+    assert all("half" not in c for c in det_calls)
+    assert all("half" not in c for c in pose_calls)
+
+    det_fast = YoloPosePlayerDetector(device="cuda", enable_pose=False, use_half=True)
+    det_calls.clear()
+    pose_calls.clear()
+    det_fast.detect_batch([frame], [0], [0.0], cal)
     assert len(det_calls) == 2
     assert all(c["half"] is True for c in det_calls)
     assert pose_calls == []
@@ -160,3 +170,4 @@ def test_render_cli_updates_names_and_generates_heatmap(tmp_path: Path, monkeypa
     assert (tmp_path / "annotated.mp4").exists()
     assert recorded["kwargs"]["player_names"]["Far-1"] == "Vu"
     assert recorded["kwargs"]["player_names"]["Far-2"] == "Tien"
+    assert recorded["kwargs"]["show_minimap_shuttle"] is False

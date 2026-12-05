@@ -7,9 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from goodminton.calibration.geometry import project_3d_to_pixel
+from goodminton.calibration.geometry import pixel_to_court_xy, project_3d_to_pixel
 from goodminton.core.types import FramePlayers, PlayerDetection, ShuttlePoint
-from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
+from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track, segment_shuttle_shots
 from goodminton.physics.speed_3d import simulate_shuttle_3d
 from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.shuttle.tracker import (
@@ -365,3 +365,358 @@ def test_minimap_draws_shuttle_dot_and_trail() -> None:
     map_region = canvas[24:500, 820:1064]
     yellow = (map_region[:, :, 0] < 40) & (map_region[:, :, 1] > 220) & (map_region[:, :, 2] > 220)
     assert int(np.sum(yellow)) >= 8
+
+
+def _make_player_det(cal, tid: int, team: str, label: str, x: float, y: float) -> PlayerDetection:
+    foot = project_3d_to_pixel(cal, np.array([[x, y, 0.0]], dtype=np.float64))[0]
+    head = project_3d_to_pixel(cal, np.array([[x, y, 1.75]], dtype=np.float64))[0]
+    bh = max(40.0, float(foot[1] - head[1]))
+    bw = 0.38 * bh
+    cx = float(0.5 * (foot[0] + head[0]))
+    return PlayerDetection(
+        track_id=tid,
+        team=team,
+        slot_label=label,
+        bbox_xyxy=(cx - bw / 2.0, float(head[1]), cx + bw / 2.0, float(foot[1])),
+        confidence=0.9,
+        court_xy=(float(x), float(y)),
+        speed_mps=0.5,
+    )
+
+
+def test_reconstruct_shuttle_3d_ignores_near_player_ray_occlusion() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    fps = 30.0
+
+    t1 = np.arange(25, dtype=np.float64) / fps
+    pts1, _ = simulate_shuttle_3d(
+        np.array([2.2, 2.2, 1.8]), np.array([1.2, 11.5, 8.8]), t1, v_terminal=6.7, max_dt=0.005
+    )
+    uv1 = project_3d_to_pixel(cal, pts1)
+
+    t2 = np.arange(22, dtype=np.float64) / fps
+    p2_start = np.array([pts1[-1, 0], pts1[-1, 1], max(1.6, float(pts1[-1, 2]))], dtype=np.float64)
+    pts2, _ = simulate_shuttle_3d(
+        p2_start, np.array([-1.0, -11.5, 7.8]), t2, v_terminal=6.7, max_dt=0.005
+    )
+    uv2 = project_3d_to_pixel(cal, pts2)
+
+    # Place a Near decoy right on the camera ray from the Far endpoint of Shot 1
+    decoy_xy = pixel_to_court_xy(cal, float(uv1[-1, 0]), float(uv1[-1, 1]), z=max(0.8, float(pts1[-1, 2])))
+    assert decoy_xy is not None
+
+    shuttle_track: list[ShuttlePoint] = []
+    frame_players: list[FramePlayers] = []
+    for i in range(25):
+        shuttle_track.append(
+            ShuttlePoint(
+                frame_idx=i,
+                timestamp_s=round(i / fps, 4),
+                x=round(float(uv1[i, 0]), 2),
+                y=round(float(uv1[i, 1]), 2),
+                confidence=0.82,
+                visible=True,
+            )
+        )
+        frame_players.append(
+            FramePlayers(
+                frame_idx=i,
+                timestamp_s=round(i / fps, 4),
+                players=[
+                    _make_player_det(cal, 1, "near", "Near-1", 2.2, 2.2),
+                    _make_player_det(cal, 2, "near", "Near-2", float(decoy_xy[0]), float(decoy_xy[1])),
+                    _make_player_det(cal, 3, "far", "Far-1", float(pts1[-1, 0]), float(pts1[-1, 1])),
+                ],
+            )
+        )
+
+    # Gap of 5 frames cleanly separates shots while remaining in the same rally
+    offset = 30
+    for f in range(25, offset):
+        shuttle_track.append(ShuttlePoint(frame_idx=f, timestamp_s=round(f / fps, 4), visible=False))
+        frame_players.append(
+            FramePlayers(
+                frame_idx=f,
+                timestamp_s=round(f / fps, 4),
+                players=[
+                    _make_player_det(cal, 1, "near", "Near-1", float(pts2[-1, 0]), float(pts2[-1, 1])),
+                    _make_player_det(cal, 2, "near", "Near-2", float(decoy_xy[0]), float(decoy_xy[1])),
+                    _make_player_det(cal, 3, "far", "Far-1", float(p2_start[0]), float(p2_start[1])),
+                ],
+            )
+        )
+
+    for j in range(len(t2)):
+        f = offset + j
+        shuttle_track.append(
+            ShuttlePoint(
+                frame_idx=f,
+                timestamp_s=round(f / fps, 4),
+                x=round(float(uv2[j, 0]), 2),
+                y=round(float(uv2[j, 1]), 2),
+                confidence=0.82,
+                visible=True,
+            )
+        )
+        frame_players.append(
+            FramePlayers(
+                frame_idx=f,
+                timestamp_s=round(f / fps, 4),
+                players=[
+                    _make_player_det(cal, 1, "near", "Near-1", float(pts2[-1, 0]), float(pts2[-1, 1])),
+                    _make_player_det(cal, 2, "near", "Near-2", float(decoy_xy[0]), float(decoy_xy[1])),
+                    _make_player_det(cal, 3, "far", "Far-1", float(p2_start[0]), float(p2_start[1])),
+                ],
+            )
+        )
+
+    recon = reconstruct_shuttle_3d_track(shuttle_track, frame_players, cal, v_terminal=6.7)
+    s1 = [sp for sp in recon[:25] if sp.court_xy is not None]
+    s2 = [sp for sp in recon[offset:] if sp.court_xy is not None]
+    assert len(s1) == 25 and len(s2) == len(t2)
+    assert s1[0].court_xy[1] < 6.7 < s1[-1].court_xy[1]  # type: ignore[index]
+    assert s2[0].court_xy[1] > 6.7 > s2[-1].court_xy[1]  # type: ignore[index]
+
+    errs1 = [float(np.hypot(sp.court_xy[0] - pts1[sp.frame_idx, 0], sp.court_xy[1] - pts1[sp.frame_idx, 1])) for sp in s1]  # type: ignore[index]
+    errs2 = [float(np.hypot(sp.court_xy[0] - pts2[sp.frame_idx - offset, 0], sp.court_xy[1] - pts2[sp.frame_idx - offset, 1])) for sp in s2]  # type: ignore[index]
+    assert float(np.median(errs1)) < 0.70
+    assert float(np.median(errs2)) < 0.70
+
+
+def test_reconstruct_shuttle_3d_splits_and_alternates_multi_shot_rally() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    fps = 30.0
+
+    t1 = np.arange(28, dtype=np.float64) / fps
+    pts1, _ = simulate_shuttle_3d(
+        np.array([2.0, 2.3, 1.5]), np.array([2.2, 16.0, 9.2]), t1, v_terminal=6.7, max_dt=0.005
+    )
+    t2 = np.arange(1, 22, dtype=np.float64) / fps
+    pts2, _ = simulate_shuttle_3d(
+        pts1[-1], np.array([-3.5, -19.0, 7.2]), t2, v_terminal=6.7, max_dt=0.005
+    )
+
+    pts_all = np.vstack([pts1, pts2])
+    uv_all = project_3d_to_pixel(cal, pts_all)
+    n_total = len(pts_all)
+
+    shuttle_track = [
+        ShuttlePoint(
+            frame_idx=i,
+            timestamp_s=round(i / fps, 4),
+            x=round(float(uv_all[i, 0]), 2),
+            y=round(float(uv_all[i, 1]), 2),
+            confidence=0.84,
+            visible=True,
+        )
+        for i in range(n_total)
+    ]
+    frame_players = [
+        FramePlayers(
+            frame_idx=i,
+            timestamp_s=round(i / fps, 4),
+            players=[
+                _make_player_det(cal, 1, "near", "Near-1", 2.0, 2.3),
+                _make_player_det(cal, 2, "near", "Near-2", float(pts2[-1, 0]), float(pts2[-1, 1])),
+                _make_player_det(cal, 3, "far", "Far-1", float(pts1[-1, 0]), float(pts1[-1, 1])),
+            ],
+        )
+        for i in range(n_total)
+    ]
+
+    shots = segment_shuttle_shots(shuttle_track)
+    assert len(shots) == 2
+
+    recon = reconstruct_shuttle_3d_track(shuttle_track, frame_players, cal, v_terminal=6.7)
+    recon_shots = segment_shuttle_shots(recon)
+    assert len(recon_shots) == 2
+    y_s1 = [p.court_xy[1] for p in recon_shots[0] if p.court_xy is not None]
+    y_s2 = [p.court_xy[1] for p in recon_shots[1] if p.court_xy is not None]
+    assert y_s1[0] < 6.7 < y_s1[-1]
+    assert y_s2[0] > 6.7 > y_s2[-1]
+
+
+def test_reconstruct_shuttle_3d_merges_high_clear_apex_gap() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    fps = 30.0
+    t = np.arange(36, dtype=np.float64) / fps
+    pts3d, _ = simulate_shuttle_3d(
+        np.array([2.5, 2.0, 1.5]), np.array([0.8, 10.5, 13.5]), t, v_terminal=6.7, max_dt=0.005
+    )
+    uv = project_3d_to_pixel(cal, pts3d)
+
+    shuttle_track: list[ShuttlePoint] = []
+    frame_players: list[FramePlayers] = []
+    for i in range(len(t)):
+        # Simulate 8-frame ceiling glare gap around apex
+        is_gap = 13 <= i <= 20
+        shuttle_track.append(
+            ShuttlePoint(
+                frame_idx=i,
+                timestamp_s=round(i / fps, 4),
+                x=None if is_gap else round(float(uv[i, 0]), 2),
+                y=None if is_gap else round(float(uv[i, 1]), 2),
+                confidence=0.0 if is_gap else 0.80,
+                visible=not is_gap,
+            )
+        )
+        frame_players.append(
+            FramePlayers(
+                frame_idx=i,
+                timestamp_s=round(i / fps, 4),
+                players=[
+                    _make_player_det(cal, 1, "near", "Near-1", 2.5, 2.0),
+                    _make_player_det(cal, 3, "far", "Far-1", float(pts3d[-1, 0]), float(pts3d[-1, 1])),
+                ],
+            )
+        )
+
+    shots = segment_shuttle_shots(shuttle_track)
+    assert len(shots) == 1
+
+    recon = reconstruct_shuttle_3d_track(shuttle_track, frame_players, cal, v_terminal=6.7)
+    ys = [p.court_xy[1] for p in recon if p.visible and p.court_xy is not None]
+    assert len(ys) == len(t) - 8
+    assert ys[0] < 6.7 < ys[-1]
+
+
+def test_clean_shuttle_track_bridges_white_wall_ballistic_gap() -> None:
+    pts = [ShuttlePoint(frame_idx=i, timestamp_s=i / 30.0) for i in range(34)]
+    gt: dict[int, tuple[float, float]] = {}
+    for f in range(4, 30):
+        t = float(f - 4)
+        gx = 260.0 + 18.0 * t - 0.12 * (t ** 2)
+        gy = 920.0 - 11.0 * t + 0.48 * (t ** 2)
+        gt[f] = (gx, gy)
+        # 9-frame dropout (f=12..20) simulating shuttle passing across white wall
+        if 12 <= f <= 20:
+            continue
+        pts[f].visible = True
+        pts[f].x = round(gx, 2)
+        pts[f].y = round(gy, 2)
+        pts[f].confidence = 0.78
+
+    cleaned = clean_shuttle_track(pts)
+    errs: list[float] = []
+    for f in range(12, 21):
+        assert cleaned[f].visible is True
+        assert cleaned[f].interpolated is True
+        gx, gy = gt[f]
+        errs.append(float(np.hypot(float(cleaned[f].x) - gx, float(cleaned[f].y) - gy)))
+    assert float(np.median(errs)) < 4.0
+
+
+def test_clean_shuttle_track_rejects_bridge_across_racket_hit_gap() -> None:
+    pts = [ShuttlePoint(frame_idx=i, timestamp_s=i / 30.0) for i in range(32)]
+    frame_players: list[FramePlayers] = []
+    for f in range(32):
+        pl = PlayerDetection(
+            track_id=1,
+            team="near",
+            slot_label="Near-1",
+            bbox_xyxy=(350.0, 900.0, 460.0, 1250.0),
+            confidence=0.9,
+            court_xy=(2.5, 3.0),
+            speed_mps=1.0,
+        )
+        frame_players.append(FramePlayers(frame_idx=f, timestamp_s=f / 30.0, players=[pl]))
+
+    # Falling incoming shot (f=4..11)
+    for f in range(4, 12):
+        k = float(f - 4)
+        pts[f].visible = True
+        pts[f].x = 300.0 + 10.0 * k
+        pts[f].y = 880.0 + 14.0 * k
+        pts[f].confidence = 0.80
+
+    # Rising return shot after 6-frame hit gap (f=18..26)
+    for f in range(18, 27):
+        k = float(f - 18)
+        pts[f].visible = True
+        pts[f].x = 410.0 - 15.0 * k
+        pts[f].y = 1020.0 - 20.0 * k
+        pts[f].confidence = 0.80
+
+    cleaned = clean_shuttle_track(pts, frame_players=frame_players)
+    for f in range(12, 18):
+        assert cleaned[f].visible is False
+
+
+def test_corridor_weak_peak_rescue_over_white_background(
+    tmp_path: Path, monkeypatch
+) -> None:
+    h, w = 1920, 1080
+    bg = np.full((h, w, 3), 50, dtype=np.uint8)
+    # Bright white wall band across middle frame region (distinct across the 3 crop bands)
+    bg[650:1050, :, :] = 180
+    shuttle_xys = [(280 + i * 28, 850 + i * 2) for i in range(TN_SEQ)]
+    decoy_xy = (850, 860)
+    static_xy = (500, 860)
+
+    frames: list[np.ndarray] = []
+    for i in range(TN_SEQ):
+        fr = bg.copy()
+        # High contrast before/after wall zone; low contrast (diff=9 < 16) in frames 3..5
+        val = 189 if 3 <= i <= 5 else 240
+        cv2.circle(fr, shuttle_xys[i], 5, (val, val, val), -1)
+        # Moving out-of-corridor decoy has >25px contrast on frame 4 so temporal check alone won't stop it
+        if i == 4:
+            cv2.circle(fr, decoy_xy, 5, (235, 235, 235), -1)
+        frames.append(fr)
+
+    trk = TrackNetV3OnnxTracker(model_cache_dir=tmp_path, conf_threshold=0.42)
+    trk._prepare_stream(bg, None)
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [type("In", (), {"name": "input"})()]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+        def run(self, *_args):
+            return [np.zeros((1, TN_SEQ, TN_H, TN_W), dtype=np.float32)]
+
+    trk._session = _FakeSession()
+    trk._input_name = "input"
+
+    def _fake_infer(self, bg_chw, frames_chw):
+        out = np.zeros((len(frames_chw), TN_H, TN_W), dtype=np.float32)
+        bg_idx = -1
+        for bi, (bpatch, _) in enumerate(self._bg_patches):
+            if np.array_equal(bpatch, bg_chw):
+                bg_idx = bi
+                break
+        if bg_idx == 1:
+            m1 = self._bg_patches[1][1]
+            for i in range(len(frames_chw)):
+                sx = int(round(m1["pad_x"] + (shuttle_xys[i][0] - m1["x0"]) * m1["scale"]))
+                sy = int(round(m1["pad_y"] + (shuttle_xys[i][1] - m1["y0"]) * m1["scale"]))
+                out[i, sy, sx] = 0.26 if 3 <= i <= 5 else 0.78
+                if 3 <= i <= 5:
+                    dx = int(round(m1["pad_x"] + (decoy_xy[0] - m1["x0"]) * m1["scale"]))
+                    dy = int(round(m1["pad_y"] + (decoy_xy[1] - m1["y0"]) * m1["scale"]))
+                    stx = int(round(m1["pad_x"] + (static_xy[0] - m1["x0"]) * m1["scale"]))
+                    sty = int(round(m1["pad_y"] + (static_xy[1] - m1["y0"]) * m1["scale"]))
+                    out[i, dy, dx] = 0.35
+                    out[i, sty, stx] = 0.38
+        return out
+
+    monkeypatch.setattr(TrackNetV3OnnxTracker, "_infer_band_chunk", _fake_infer)
+
+    pts = trk.process_frames_chunk(
+        frames,
+        list(range(TN_SEQ)),
+        [i / 30.0 for i in range(TN_SEQ)],
+        bg,
+    )
+    for i in (3, 4, 5):
+        assert pts[i].visible is True
+        assert pts[i].corridor_rescued is True
+        assert abs(float(pts[i].x) - shuttle_xys[i][0]) < 8.0
+        assert abs(float(pts[i].y) - shuttle_xys[i][1]) < 8.0
+
+    cleaned = clean_shuttle_track(pts, min_conf=0.42)
+    for i in (3, 4, 5):
+        assert cleaned[i].visible is True
+        assert cleaned[i].corridor_rescued is True

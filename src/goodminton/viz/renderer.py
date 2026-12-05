@@ -270,6 +270,7 @@ def render_annotated_video(
     show_score_hud: bool = False,
     player_names: dict[str, str] | None = None,
     court_overlay_alpha: float = 0.18,
+    show_minimap_shuttle: bool = False,
     verbose: bool = True,
 ) -> Path:
     """Render annotated MP4 with subtle court lines, player boxes, shuttle tail, and mini-map."""
@@ -403,18 +404,19 @@ def render_annotated_video(
                 elif (f_idx - last_shuttle_fidx) > 2:
                     trail.clear()
 
-                if sp is not None and sp.visible and sp.court_xy is not None:
-                    cx, cy = float(sp.court_xy[0]), float(sp.court_xy[1])
-                    if (f_idx - last_mm_fidx) > 2 or (
-                        last_mm_xy is not None
-                        and float(np.hypot(cx - last_mm_xy[0], cy - last_mm_xy[1])) > 3.5
-                    ):
+                if show_minimap_shuttle:
+                    if sp is not None and sp.visible and sp.court_xy is not None:
+                        cx, cy = float(sp.court_xy[0]), float(sp.court_xy[1])
+                        if (f_idx - last_mm_fidx) > 2 or (
+                            last_mm_xy is not None
+                            and float(np.hypot(cx - last_mm_xy[0], cy - last_mm_xy[1])) > 3.5
+                        ):
+                            minimap_shuttle_trail.clear()
+                        minimap_shuttle_trail.append((cx, cy, sp.height_m))
+                        last_mm_fidx = f_idx
+                        last_mm_xy = (cx, cy)
+                    elif (f_idx - last_mm_fidx) > 2:
                         minimap_shuttle_trail.clear()
-                    minimap_shuttle_trail.append((cx, cy, sp.height_m))
-                    last_mm_fidx = f_idx
-                    last_mm_xy = (cx, cy)
-                elif (f_idx - last_mm_fidx) > 2:
-                    minimap_shuttle_trail.clear()
 
                 active_shot: ShotMetrics | None = None
                 if show_score_hud:
@@ -481,7 +483,11 @@ def render_annotated_video(
                     active_shot,
                     player_names=names,
                     top_y=96 if show_score_hud else 24,
-                    shuttle_trail=list(minimap_shuttle_trail) if minimap_shuttle_trail else None,
+                    shuttle_trail=(
+                        list(minimap_shuttle_trail)
+                        if (show_minimap_shuttle and minimap_shuttle_trail)
+                        else None
+                    ),
                 )
                 proc.stdin.write(canvas.tobytes())
                 rendered_frames += 1

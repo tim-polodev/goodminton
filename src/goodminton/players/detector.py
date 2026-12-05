@@ -53,7 +53,7 @@ class YoloPosePlayerDetector:
         max_occlusion_frames: int = 75,
         model_cache_dir: Path | None = None,
         enable_pose: bool = True,
-        use_half: bool | None = None,
+        use_half: bool = False,
     ) -> None:
         self.det_model_name = det_model_name
         self.pose_model_name = model_name
@@ -64,7 +64,7 @@ class YoloPosePlayerDetector:
         self.far_imgsz = far_imgsz
         self.model_cache_dir = model_cache_dir
         self.enable_pose = enable_pose
-        self.use_half = self.device.startswith("cuda") if use_half is None else bool(use_half)
+        self.use_half = bool(use_half)
         self.slot_tracker = DoublesSlotTracker(
             runoff_x_m=runoff_x_m,
             runoff_y_m=runoff_y_m,

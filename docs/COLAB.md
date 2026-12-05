@@ -1,6 +1,6 @@
 # Running Goodminton on Google Colab (GPU)
 
-Google Colab GPUs (**L4**, **A100**, or **T4**) run Goodminton several times faster than local CPU/MPS by accelerating YOLO11 in FP16 (`cuda`), TrackNetV3 via ONNX Runtime `CUDAExecutionProvider`, and hardware encoding (`h264_nvenc` when supported, else multi-threaded `libx264`). With scoring disabled (`--disable-scoring`, default), the extra pose pass (`yolo11s-pose.pt`) is automatically skipped as well.
+Google Colab GPUs (**L4**, **A100**, or **T4**) run Goodminton several times faster than local CPU/MPS by accelerating YOLO11 in full FP32 precision (`cuda`, preserving Far-court recall), `yolo11s-pose` keypoints (for occluded-teammate hip depth), TrackNetV3 via ONNX Runtime `CUDAExecutionProvider`, and hardware encoding (`h264_nvenc` when supported, else multi-threaded `libx264`). Pass `--no-pose` only if you want a faster draft without pose keypoints.
 
 > **Google AI Ultra / Colab Compute Units:** Google AI Ultra plans include **2,000 Compute Units (CUs)/month**. Analyzing and rendering a ~7.5-minute `1.6 GB` `1080×1920` match typically takes **~8–12 min on L4 (~0.3–0.6 CUs)** or **~5–8 min on A100 (~0.5–1.5 CUs)**, and Cell 7 calls `runtime.unassign()` automatically when done so idle time does not burn units.
 
@@ -58,7 +58,7 @@ Because `tim-polodev/goodminton` is a private repository *(skip this step if usi
 2. Select **Runtime → Change runtime type**:
    - **L4 GPU** *(recommended balance)*: Fast (~8–12 min total), low burn (~2–3 CUs/hr), supports `BATCH_SIZE = 32`.
    - **A100 GPU** *(fastest)*: ~5–8 min total, higher burn (~6–11 CUs/hr), `BATCH_SIZE = 32`.
-   - **T4 GPU** *(fallback)*: ~15–22 min total, lowest burn (~1.1–1.7 CUs/hr); set `BATCH_SIZE = 16` in Cell 2 if VRAM gets tight.
+   - **T4 GPU** *(fallback)*: lowest burn (`~1.32 CUs/hr`), supports `BATCH_SIZE = 16`. On a 7.5-minute `1080×1920` match with full FP32 + Pose ON, tracking + heatmap take `~40 min (~0.85 CUs)` and adding `libx264` rendering takes `~62 min (~1.44 CUs)`. *(Tip: omit `--render-video` on T4 and run `goodminton render` locally on macOS via `h264_videotoolbox` in ~2 min to save ~35–40% Compute Units.)*
 3. Review player names (`NEAR1`, `NEAR2`, `FAR1`, `FAR2`) and `VIDEO_NAME` / `OUTPUT_NAME` in Cell 2.
 
 ---
@@ -73,7 +73,7 @@ Click **Runtime → Run all** (or run Cells 1–7 in order). Confirm GPU acceler
    - `Selected Encoder   : h264_nvenc` (or `libx264` if the host container lacks NVENC driver libraries)
 2. **Cell 5 live `[4/6]` log** should show:
    ```text
-   [4/6] Tracking players & shuttlecock (device=cuda, pose=off, fp16=on, tracknet=CUDAExecutionProvider, batch=32, ~... frames)...
+   [4/6] Tracking players & shuttlecock (device=cuda, pose=on, fp16=off, tracknet=CUDAExecutionProvider, batch=32, ~... frames)...
    ```
    Followed by `[Track]` and `[Render]` updates every ~5 seconds with frame count, FPS, and ETA.
 
@@ -83,7 +83,7 @@ Click **Runtime → Run all** (or run Cells 1–7 in order). Confirm GPU acceler
 
 - Cell 6 copies `annotated.mp4`, `heatmap.png`, `match_analysis.json`, `rallies.csv`, and `shots.csv` back to `MyDrive/goodminton/outputs/<OUTPUT_NAME>/`, displays `heatmap.png` inline, and verifies `annotated.mp4` is non-empty.
 - Cell 7 syncs the filesystem and calls `runtime.unassign()` when `AUTO_DISCONNECT = True` so Colab disconnects immediately when finished.
-- Note that downloaded model weights (`yolo11m.pt`, `tracknet3_fp32.onnx`) are cached in `MyDrive/goodminton/model_cache/` so subsequent Colab runs start much faster.
+- Note that downloaded model weights (`yolo11m.pt`, `yolo11s-pose.pt`, `tracknet3_fp32.onnx`) are cached in `MyDrive/goodminton/model_cache/` so subsequent Colab runs start much faster.
 
 ---
 
@@ -97,3 +97,4 @@ Click **Runtime → Run all** (or run Cells 1–7 in order). Confirm GPU acceler
 | Auto-calibration fails on missing `calibration.json` | Difficult lighting or camera angle on median background | Upload your working `outputs/calibration.json` from your Mac to `MyDrive/goodminton/calibration.json`. |
 | Slow video reads / Google Drive stalls | Reading large video directly from Drive FUSE mount | Ensure Cell 4 completed; Cell 5 always reads from `/content/work/<VIDEO_NAME>` on local SSD, not `/content/drive`. |
 | `[Render]` uses `libx264` instead of `h264_nvenc` | Some Colab VM containers restrict NVENC host access | Normal fallback — `_nvenc_is_usable()` verified NVENC was unavailable and chose multi-threaded `libx264` automatically. |
+| `ModuleNotFoundError: No module named 'goodminton.viz'` | Repo cloned/extracted to `/content/goodminton` while CWD is `/content`, creating a namespace package that shadows editable install | Clone/extract into `/content/goodminton_repo` instead and run `site.main(); importlib.invalidate_caches()` after `pip install --no-deps -e`. |

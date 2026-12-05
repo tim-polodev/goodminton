@@ -15,7 +15,7 @@ flowchart TD
     M --> A["Acoustic Hit Onset Detection (1.5-8 kHz Bandpass + MAD SNR)"]
 
     V --> R["Single-Pass Batched VideoReader (Auto-Rotate + BGR24)"]
-    R -->|"Batch = 16/32 frames"| PD["YoloPosePlayerDetector (yolo11m FP16-on-CUDA + optional pose)"]
+    R -->|"Batch = 16/32 frames"| PD["YoloPosePlayerDetector (yolo11m FP32 + yolo11s-pose)"]
     R -->|"Chunk = 8 frames"| ST["TrackNetV3OnnxTracker (CUDA / CoreML / CPU)"]
 
     C --> PD
@@ -73,9 +73,9 @@ Player tracking splits into **two-scale court-guided detection** (`detector.py`)
 ### 3.1 Two-Scale Court-Guided Detection (`src/goodminton/players/detector.py`)
 - **Court ROI & Far Zoom ROI (`_get_rois`)**: Projects 3D court bounds with runoff (`X ∈ [-1.6, 7.7] m`, `Y ∈ [-2.0, 14.8] m`, `Z ≤ 2.6 m`) for `court_roi`, plus a dedicated `far_roi` (`X ∈ [-1.4, 7.5] m`, `Y ∈ [6.0, 14.8] m`) to enlarge distant far-court players.
 - **Batched Detection + Optional Pose Attachment (`detect_batch`, default batch `16`, `--batch-size 32` on L4/A100)**:
-  1. `yolo11m.pt` on `court_crops` (`imgsz=960`, `iou=0.50`, `conf=0.14`, `half=True` on CUDA) — full-court person boxes.
-  2. `yolo11m.pt` on `far_crops` (`imgsz=960`, `iou=0.62`, `conf=0.14`, `half=True` on CUDA) — zoomed far-court person boxes.
-  3. `yolo11s-pose.pt` on `court_crops` (`imgsz=640`, `iou=0.55`, `half=True` on CUDA) — 17 COCO keypoints attached to person boxes via `_attach_pose_keypoints` (`IoU >= 0.40`). Only loaded and executed when `enable_pose=True` (automatically disabled when `enable_scoring=False` to speed up inference on both Apple Silicon and CUDA).
+  1. `yolo11m.pt` on `court_crops` (`imgsz=960`, `iou=0.50`, `conf=0.14`, FP32 by default) — full-court person boxes.
+  2. `yolo11m.pt` on `far_crops` (`imgsz=960`, `iou=0.62`, `conf=0.14`, FP32 by default) — zoomed far-court person boxes.
+  3. `yolo11s-pose.pt` on `court_crops` (`imgsz=640`, `iou=0.55`, FP32 by default) — 17 COCO keypoints attached to person boxes via `_attach_pose_keypoints` (`IoU >= 0.40`). Enabled by default (`enable_pose=True`) because `DoublesSlotTracker` relies on hip keypoints (`kps[11], kps[12]`) during same-side teammate occlusions (pass `--no-pose` for faster draft runs).
 - **Crop-Boundary & Duplicate Guards**:
   - `_filter_far_roi_dets`: Rejects `far_roi` detections whose bottom edge is clipped by an internal bottom boundary of `far_roi` (`fy1 < frame_h - 8 and by2 >= fy1 - 8.0`) or whose projected foot lands on the Near half (`Y < NET_Y_M - 0.8`), preventing amputated upper-body Near crops from overriding full `court_roi` Near boxes.
   - `_merge_court_and_far` & `_suppress_same_person_duplicates`: Prefers zoomed `far_dets`, merges duplicates when `IoU > 0.55` and floor distance `< 0.9 m`, and removes nested same-person boxes (`IoU >= 0.48` or `overlap_min >= 0.72` with `same_top`) while keeping genuine behind-player boxes.
@@ -130,22 +130,23 @@ flowchart LR
 - **Court-Guided Flight ROI (`_compute_active_roi`)**: Projects a 3D volume around the court (`X ∈ [-0.8, 6.9] m`, `Y ∈ [-0.5, 13.8] m`, height up to `7.5 m` for high clears).
 - **`native_16x9` 3-Band Portrait Preprocessing (`_build_crop_bands`)**: Full-frame letterboxing shrinks `9:16` (`1080×1920`) video severely with wide black pillarboxes. Instead, `native_16x9` slices `rw × round(rw * 288 / 512)` (`1080×608` -> `0.474×` scale, zero padding) across `3` overlapping horizontal bands covering `8%..82%` of the active flight ROI height. Other supported modes: `two_band` and `letterbox`.
 - **Heatmap Decoding, Motion Gating & Multi-Band Selection**: Applies sigmoid if outputs are raw logits, extracts up to `4` NMS-separated (`nms_radius=10`) peaks `>= conf_threshold` (`0.42`) via `_extract_heatmap_peaks` (`5×5` centroid), rejects stationary fixtures (`_patch_temporal_motion_p90 < 16.0` vs. `±2` frames inside the chunk), penalizes detections inside player lower-body/racket-handle/shoe regions (`-0.22`, rejecting `< 0.52` unless bridging an open-air trajectory), and locks onto smooth ballistic flights (`+0.25` within `75 px` after `>= 2` smooth frames, `-0.18` on `> 120 px` mid-flight teleports away from players).
+- **Corridor-Guided Weak-Peak Rescue**: When an active smooth track (`>= 2` consecutive smooth frames) passes over a bright/white background (`_patch_bg_brightness_p75 >= 100.0`) and standard peaks drop out, Pass 2 relaxes thresholds (`rescue_conf_threshold = 0.18`, `rescue_min_temporal_motion = 5.0`) strictly inside a narrow `min(48, 22 + 6*dt)` px predicted corridor (`p + v*dt + 0.5*a*dt^2`, capped at `6` consecutive rescued frames, excluding player bodies), tagging recovered points with `corridor_rescued = True`.
 - `MotionBlobShuttleTracker` serves as a lightweight background-subtraction + frame-diff fallback/testing backend (`--shuttle-backend motion`).
 
 ### 4.2 Trajectory Cleaning, Ballistic Smoothing & 3D Minimap Reconstruction (`postprocess.py`, `physics/shuttle_3d.py`)
-`clean_shuttle_track` applies 6 sequential passes (also runnable offline via `goodminton render ... --reclean-shuttle`):
-1. **Confidence Floor & Stale-Interpolation Strip**: Clears prior `interpolated` flags and detections below `min_conf` (`0.42`).
+`clean_shuttle_track` applies 7 sequential passes (also runnable offline via `goodminton render ... --reclean-shuttle`):
+1. **Confidence Floor & Stale-Interpolation Strip**: Clears prior `interpolated` flags and detections below `min_conf` (`0.42`, preserving `corridor_rescued` detections).
 2. **Local Static Suppression**: Drops detections staying within `4.5 px` for `>= 5` neighboring visible frames.
 3. **Global Motionless-Pinpoint Hotspot Suppression**: Bins motionless detections (`min_step < 1.8 px`) across the entire match into `4 px` cells; any `3×3` cell cluster accumulating `>= 6` motionless hits is marked a permanent background hotspot (lights, wall pinholes, floor specks) and cleared whenever `min_step < 4.0 px` or `conf < 0.60`.
 4. **Jump Spike & Player-Body Gates**: Drops single-frame spikes (`> 180 px/frame` out and back) and low-confidence detections (`< 0.58`) inside player body/racket-handle/shoe boxes unless smoothly bridged by open-air frames on both sides.
 5. **Multi-Hypothesis Ballistic Tracklet Builder & Interval Claiming**: Groups observations using a 2nd-order kinematic predictor (`p + v*dt + 0.5*a*dt^2`, tight gate `<= 95 px`), filters weak/short/body-trapped tracklets, claims the full `[start_frame..end_frame]` window of top hypotheses so alternating ping-pong distractions cannot interleave inside an active smash, and splits at genuine hit reversals (`angle > 58°`).
-6. **Within-Shot Quadratic Filtering, Savitzky-Golay Smoothing & Ballistic Interpolation**: Rejects residual curve outliers (`> 22 px` vs. local `deg=2` fit), applies Savitzky-Golay (`window <= 7, poly=2`) strictly within each shot, and bridges `1..3`-frame internal gaps using local quadratic polynomials.
+6. **Within-Shot Quadratic Filtering, Savitzky-Golay Smoothing & Short-Gap Interpolation**: Rejects residual curve outliers (`> 22 px` vs. local `deg=2` fit), applies Savitzky-Golay (`window <= 7, poly=2`) strictly within each shot, and bridges `1..3`-frame internal gaps using local quadratic polynomials.
+7. **Physics-Gated Cross-Tracklet Ballistic Gap Bridging (`_bridge_ballistic_shot_gaps`)**: Bridges medium dropouts (`1..18` frames, e.g., shuttle crossings over bright/white backgrounds) between consecutive shots using endpoint-pinned cubic (or quadratic fallback) fits whenever joint residual RMS (`<= 9.5–11.0 px`), velocity-chord consistency, downward gravity curvature (`a_y ∈ [-1.2, 10.0]`), no horizontal velocity flip/surge, and no acoustic hit / player-reach direction bend veto indicate a continuous free flight. Filled points are marked `interpolated = True` and rendered seamlessly with the active shuttle trail.
 
-`reconstruct_shuttle_3d_track` (`src/goodminton/physics/shuttle_3d.py`) then solves court `court_xy` and height `height_m` for each shot so the shuttlecock can be drawn on the 2D minimap:
-- **Tier 1 (3D RK4 Drag Optimization)**: Anchors shot endpoints to nearby players (`pixel_to_ray_3d`, `< 1.65 m`) or descending floor intersections and fits the 3D RK4 aerodynamic trajectory (`v_terminal=6.7 m/s`, `least_squares` with `soft_l1`), accepting fits with RMS `< 35 px` inside extended court bounds.
-- **Tier 2 / 3 Fallbacks**: Uses player-anchored linear `Y(t)` ray intersection (`_ray_intersect_y`) when shorter than 5 frames or high-RMS, and bounded `Z = 1.8 m` plane intersection for clean unanchored fragments.
-
-> **Known Limitation (Experimental 3D Minimap Depth)**: Monocular 3D shuttle depth / cross-net endpoint disambiguation on the minimap is currently experimental — in a rear-elevated camera view, same-side ray-cylinder matching can pin both shot endpoints to the Near half and miss cross-net flights (`Near <-> Far`). This is scheduled for follow-up refinement.
+`reconstruct_shuttle_3d_track` (`src/goodminton/physics/shuttle_3d.py`) solves court `court_xy` and height `height_m` across every shot so the minimap shuttle accurately crosses the net:
+- **Multi-Scale Hit Segmentation & Clear Merging (`segment_shuttle_shots`)**: Splits contiguous flights on gravity-violating falling-to-rising rebounds (`+y` apex rebounds), multi-scale direction bends (`> 55°`, preserving smooth ballistic apexes), and smash/drive speed jumps, while bridging `4..14`-frame high-clear apex gaps (`_merge_ballistic_fragments`) when polynomial curvature matches free-fall flight.
+- **Per-Side Anchors & 4-Hypothesis Cross-Net RK4 (`_find_side_anchor`, `_fit_shot_hypothesis`)**: Evaluates separate candidate anchors on the `near` and `far` halves (scoring 3D cylinder proximity + scale-normalized expanded 2D bounding-box proximity so near players standing along a camera ray cannot hijack far-court shots). Fits 3D RK4 aerodynamic drag trajectories (`v_terminal=6.7 m/s`, `least_squares` with `soft_l1`, with Ray-Y depth fallback for `2..4`-frame shots and hidden-hit splitting above `24 px` RMS) across `(near->far, far->near, near->near, far->far)`, penalizing same-side flights (`+22`), low net clearances (`Y = 6.70 m`), and implausible launch speeds.
+- **Rally-Level Viterbi Decoding & Plane Fallback**: Runs dynamic programming across consecutive shots in a rally (`gap <= 5` frames penalizes endpoint side mismatches by `+25`, `6..18` frames by `+8`) to enforce physically consistent `Near <-> Far <-> Near` alternation, falling back to bounded `Z = 1.8 m` plane intersection only when no valid 3D hypothesis exists.
 
 ---
 
@@ -170,7 +171,7 @@ flowchart LR
 - **Custom Player Names & Named Minimap**:
   - `player_names` maps internal slots to display names (defaults: `Near-1 -> Long`, `Near-2 -> Tung`, `Far-1 -> Vu`, `Far-2 -> Tien`; configurable via `--near1`, `--near2`, `--far1`, `--far2`) and is stored on `MatchAnalysis.player_names`.
   - Use `goodminton render <video> <match_analysis.json>` (plus `--reclean-shuttle` to re-run ballistic shuttle cleaning & 3D minimap reconstruction) to re-render `annotated.mp4` and `heatmap.png` with updated labels or `--court-alpha` without re-running tracking.
-  - `_draw_minimap` softly clamps player dots within `[x0 - 4, x0 + map_w + 4]` and `[y0 - 4, y0 + map_h + 4]`, places shadowed display names next to each dot using collision avoidance (`below / above / right / left`) clamped inside the minimap bounds, and draws the reconstructed 3D shuttlecock as a bright yellow dot with a height halo ring (`4..11 px` proportional to `height_m`) and fading trail (resetting on `> 2`-frame gaps or `> 3.5 m` discontinuities). When `enable_scoring=False`, the top score HUD is omitted and the minimap sits at `top_y = 24`.
+  - `_draw_minimap` softly clamps player dots within `[x0 - 4, x0 + map_w + 4]` and `[y0 - 4, y0 + map_h + 4]`, places shadowed display names next to each dot using collision avoidance (`below / above / right / left`) clamped inside the minimap bounds, and optionally draws the reconstructed 3D shuttlecock (`show_minimap_shuttle`, disabled by default — opt in via `--minimap-shuttle`) as a bright yellow dot with a height halo ring (`4..11 px` proportional to `height_m`) and fading trail (resetting on `> 2`-frame gaps or `> 3.5 m` discontinuities). When `enable_scoring=False`, the top score HUD is omitted and the minimap sits at `top_y = 24`.
 - **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
   - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking including `device`, `pose`, `fp16`, `tracknet` provider, and `batch`, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
 - **Hardware Video Encoding (`_select_video_encoder_args`)**: Selects `h264_videotoolbox` on macOS, probes `h264_nvenc` via a 1-frame runtime test (`_nvenc_is_usable()`) on CUDA hosts, and falls back to multi-threaded `libx264` (`--encoder auto|videotoolbox|nvenc|libx264`). See [COLAB.md](COLAB.md) for the Google Colab GPU workflow.
@@ -183,7 +184,8 @@ flowchart LR
 | Subsystem | Parameter | Default | Role |
 | :--- | :--- | :--- | :--- |
 | Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + optional COCO keypoints |
-| Player Detector | `enable_pose` | `None` (follows `enable_scoring`) | Skips pose model & 3rd YOLO pass when scoring is off |
+| Player Detector | `enable_pose` | `True` (`--pose`) | Runs `yolo11s-pose` for occluded hip depth & wrists (`--no-pose` disables) |
+| Video Rendering | `show_minimap_shuttle` | `False` (`--no-minimap-shuttle`) | Hides experimental 3D shuttlecock dot on minimap unless `--minimap-shuttle` |
 | Player Detector | `player_imgsz` / `player_far_imgsz` | `960` / `960` | Resolution for court & zoomed far crops |
 | Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size (`--batch-size`) |
 | Slot Tracker | `player_names` | `Long / Tung / Vu / Tien` | Display names for `Near-1/2`, `Far-1/2` |
@@ -194,6 +196,8 @@ flowchart LR
 | Slot Tracker | `player_hampel_window` / `player_smooth_window` | `7` / `9` | BBox despiking & config smoothing window |
 | Shuttle Tracker | `tracknet_preprocess` | `native_16x9` | Portrait-safe 3-band crop mode |
 | Shuttle Tracker | `tracknet_conf_threshold` | `0.42` | Heatmap peak confidence threshold |
+| Shuttle Tracker | `rescue_conf_threshold` / `rescue_min_temporal_motion` | `0.18` / `5.0` | Corridor-guided weak-peak rescue thresholds over bright backgrounds (`>= 100` gray, `<= 6` consecutive frames) |
+| Shuttle Postprocess | `bridge_max_gap` | `18` | Max cross-tracklet dropout (frames) bridged by physics-gated cubic/quadratic fit |
 | Physics & FSM | `enable_scoring` | `False` | Enable audio hits, rallies & score HUD (`--enable-scoring`) |
 | Physics & FSM | `shuttle_terminal_velocity_mps` | `6.7` | Badminton shuttle aerodynamic terminal speed |
 | Physics & FSM | `rally_gap_end_s` / `rally_min_hits` | `2.2` / `2` | Inter-hit timeout & minimum rally size |

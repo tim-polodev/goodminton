@@ -76,6 +76,7 @@ class ShuttlePoint(BaseModel):
     confidence: float = 0.0
     visible: bool = False
     interpolated: bool = False
+    corridor_rescued: bool = False
     court_xy: tuple[float, float] | None = None
     height_m: float | None = None
 

@@ -214,6 +214,19 @@ def _patch_temporal_motion_p90(
     return float(np.percentile(max_diff, 90))
 
 
+def _patch_bg_brightness_p75(
+    bg_gray: np.ndarray, x: float, y: float, radius: int = 8
+) -> float:
+    """Measure 75th-percentile median background intensity around `(x, y)`."""
+    h, w = bg_gray.shape[:2]
+    cx, cy = int(round(x)), int(round(y))
+    x0, x1 = max(0, cx - radius), min(w, cx + radius + 1)
+    y0, y1 = max(0, cy - radius), min(h, cy + radius + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return float(np.percentile(bg_gray[y0:y1, x0:x1], 75))
+
+
 def _point_in_player_body_boxes(
     x: float,
     y: float,
@@ -270,33 +283,47 @@ class TrackNetV3OnnxTracker:
         conf_threshold: float = 0.42,
         device: str = "auto",
         min_temporal_motion: float = 16.0,
+        rescue_conf_threshold: float = 0.18,
+        rescue_min_temporal_motion: float = 5.0,
+        rescue_bg_luminance: float = 100.0,
+        max_consecutive_rescued: int = 6,
     ) -> None:
         self.model_cache_dir = model_cache_dir
         self.preprocess_mode = preprocess_mode
         self.conf_threshold = conf_threshold
         self.device = device
         self.min_temporal_motion = min_temporal_motion
+        self.rescue_conf_threshold = rescue_conf_threshold
+        self.rescue_min_temporal_motion = rescue_min_temporal_motion
+        self.rescue_bg_luminance = rescue_bg_luminance
+        self.max_consecutive_rescued = max_consecutive_rescued
         self.active_provider: str = "uninitialized"
         self._session = None
         self._input_name: str = ""
         self._stream_key: tuple[int, int, str] | None = None
         self._bands: list[tuple[int, int, int, int]] = []
         self._bg_patches: list[tuple[np.ndarray, dict[str, float]]] = []
+        self._bg_gray: np.ndarray | None = None
         self._last_vis_xy: tuple[float, float] | None = None
         self._last_vis_vel: tuple[float, float] | None = None
+        self._last_vis_acc: tuple[float, float] | None = None
         self._last_vis_frame: int = -999
         self._last_vis_in_body: bool = False
         self._consecutive_smooth: int = 0
+        self._consecutive_rescued: int = 0
 
     def reset_stream(self) -> None:
         self._stream_key = None
         self._bands = []
         self._bg_patches = []
+        self._bg_gray = None
         self._last_vis_xy = None
         self._last_vis_vel = None
+        self._last_vis_acc = None
         self._last_vis_frame = -999
         self._last_vis_in_body = False
         self._consecutive_smooth = 0
+        self._consecutive_rescued = 0
 
     def _prepare_stream(
         self,
@@ -305,17 +332,20 @@ class TrackNetV3OnnxTracker:
     ) -> None:
         h, w = median_bg_bgr.shape[:2]
         key = (w, h, self.preprocess_mode)
-        if self._stream_key == key and self._bg_patches:
+        if self._stream_key == key and self._bg_patches and self._bg_gray is not None:
             return
         roi = _compute_active_roi(w, h, calibration)
         self._bands = _build_crop_bands(roi, self.preprocess_mode)
         self._bg_patches = [_letterbox_patch(median_bg_bgr, b) for b in self._bands]
+        self._bg_gray = cv2.cvtColor(median_bg_bgr, cv2.COLOR_BGR2GRAY)
         self._stream_key = key
         self._last_vis_xy = None
         self._last_vis_vel = None
+        self._last_vis_acc = None
         self._last_vis_frame = -999
         self._last_vis_in_body = False
         self._consecutive_smooth = 0
+        self._consecutive_rescued = 0
 
     def _ensure_session(self):
         if self._session is not None:
@@ -421,17 +451,35 @@ class TrackNetV3OnnxTracker:
                 best_x: float | None = None
                 best_y: float | None = None
                 best_in_body = False
+                best_rescued = False
 
                 dt_prev = f_idx - self._last_vis_frame
-                if self._last_vis_xy is not None and 1 <= dt_prev <= 4:
-                    if self._last_vis_vel is not None and dt_prev <= 3:
-                        pred_x = self._last_vis_xy[0] + self._last_vis_vel[0] * dt_prev
-                        pred_y = self._last_vis_xy[1] + self._last_vis_vel[1] * dt_prev
-                    else:
+                if self._last_vis_xy is not None and 1 <= dt_prev <= 8:
+                    if self._last_vis_vel is not None:
+                        if self._last_vis_acc is not None and dt_prev <= 6:
+                            pred_x = (
+                                self._last_vis_xy[0]
+                                + self._last_vis_vel[0] * dt_prev
+                                + 0.5 * self._last_vis_acc[0] * (dt_prev * dt_prev)
+                            )
+                            pred_y = (
+                                self._last_vis_xy[1]
+                                + self._last_vis_vel[1] * dt_prev
+                                + 0.5 * self._last_vis_acc[1] * (dt_prev * dt_prev)
+                            )
+                        elif dt_prev <= 5:
+                            pred_x = self._last_vis_xy[0] + self._last_vis_vel[0] * dt_prev
+                            pred_y = self._last_vis_xy[1] + self._last_vis_vel[1] * dt_prev
+                        else:
+                            pred_x = pred_y = None  # type: ignore[assignment]
+                    elif dt_prev <= 4:
                         pred_x, pred_y = self._last_vis_xy
+                    else:
+                        pred_x = pred_y = None  # type: ignore[assignment]
                 else:
                     pred_x = pred_y = None  # type: ignore[assignment]
 
+                # Pass 1: standard high-confidence + temporal motion selection
                 for bi in range(len(self._bands)):
                     peaks = _extract_heatmap_peaks(
                         band_hms[bi][i],
@@ -482,26 +530,91 @@ class TrackNetV3OnnxTracker:
                             best_x, best_y = px, py
                             best_in_body = in_body
 
+                # Pass 2: corridor-guided weak-peak rescue over bright background
+                if (
+                    best_x is None
+                    and self._consecutive_smooth >= 2
+                    and self._consecutive_rescued < self.max_consecutive_rescued
+                    and pred_x is not None
+                    and pred_y is not None
+                    and 1 <= dt_prev <= 6
+                    and self._bg_gray is not None
+                    and _patch_bg_brightness_p75(self._bg_gray, pred_x, pred_y)
+                    >= self.rescue_bg_luminance
+                ):
+                    corridor_r = min(48.0, 22.0 + 6.0 * dt_prev)
+                    best_rescue_cost = 1e9
+                    for bi in range(len(self._bands)):
+                        weak_peaks = _extract_heatmap_peaks(
+                            band_hms[bi][i],
+                            self._bg_patches[bi][1],
+                            self.rescue_conf_threshold,
+                            max_peaks=6,
+                        )
+                        for px, py, conf in weak_peaks:
+                            dist = float(np.hypot(px - pred_x, py - pred_y))
+                            if dist > corridor_r:
+                                continue
+                            if frame_boxes and _point_in_player_body_boxes(px, py, frame_boxes):
+                                continue
+                            if (
+                                self.rescue_min_temporal_motion > 0.0
+                                and _patch_temporal_motion_p90(sub_frames, i, px, py)
+                                < self.rescue_min_temporal_motion
+                            ):
+                                continue
+                            if (
+                                _patch_bg_brightness_p75(self._bg_gray, px, py)
+                                < self.rescue_bg_luminance
+                            ):
+                                continue
+                            cost = dist - 25.0 * conf
+                            if cost < best_rescue_cost:
+                                best_rescue_cost = cost
+                                best_conf = conf
+                                best_x, best_y = px, py
+                                best_in_body = False
+                                best_rescued = True
+
                 visible = best_x is not None and best_y is not None
                 if visible:
                     assert best_x is not None and best_y is not None
-                    if pred_x is not None and dt_prev <= 3 and float(np.hypot(best_x - pred_x, best_y - pred_y)) <= 75.0:
+                    if (
+                        pred_x is not None
+                        and dt_prev <= 3
+                        and float(np.hypot(best_x - pred_x, best_y - pred_y)) <= 75.0
+                    ):
                         self._consecutive_smooth += 1
                     else:
                         self._consecutive_smooth = 1
+                    self._consecutive_rescued = (
+                        self._consecutive_rescued + 1 if best_rescued else 0
+                    )
                     if self._last_vis_xy is not None and 1 <= dt_prev <= 3:
                         step = float(
                             np.hypot(best_x - self._last_vis_xy[0], best_y - self._last_vis_xy[1])
                         )
                         if step <= 165.0 * dt_prev:
-                            self._last_vis_vel = (
-                                (best_x - self._last_vis_xy[0]) / dt_prev,
-                                (best_y - self._last_vis_xy[1]) / dt_prev,
-                            )
+                            new_vx = (best_x - self._last_vis_xy[0]) / dt_prev
+                            new_vy = (best_y - self._last_vis_xy[1]) / dt_prev
+                            old_vel = self._last_vis_vel
+                            if old_vel is not None:
+                                ax = (new_vx - old_vel[0]) / dt_prev
+                                ay = float(np.clip((new_vy - old_vel[1]) / dt_prev, -2.0, 6.0))
+                                an = float(np.hypot(ax, ay))
+                                if an > 10.0:
+                                    ax *= 10.0 / an
+                                    ay *= 10.0 / an
+                                self._last_vis_acc = (ax, ay)
+                            else:
+                                self._last_vis_acc = None
+                            self._last_vis_vel = (new_vx, new_vy)
                         else:
                             self._last_vis_vel = None
+                            self._last_vis_acc = None
                     else:
                         self._last_vis_vel = None
+                        self._last_vis_acc = None
                     self._last_vis_xy = (float(best_x), float(best_y))
                     self._last_vis_frame = f_idx
                     self._last_vis_in_body = best_in_body
@@ -514,6 +627,7 @@ class TrackNetV3OnnxTracker:
                         y=round(best_y, 2) if visible else None,
                         confidence=round(max(0.0, best_conf), 4),
                         visible=visible,
+                        corridor_rescued=best_rescued,
                     )
                 )
         return results

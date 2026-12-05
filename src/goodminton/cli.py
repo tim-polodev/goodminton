@@ -119,6 +119,16 @@ def analyze(
         "--heatmap/--no-heatmap",
         help="Generate court movement heatmap.png.",
     ),
+    pose: bool = typer.Option(
+        True,
+        "--pose/--no-pose",
+        help="Run pose model for hip/wrist keypoints (recommended for occluded player depth).",
+    ),
+    minimap_shuttle: bool = typer.Option(
+        False,
+        "--minimap-shuttle/--no-minimap-shuttle",
+        help="Draw experimental 3D shuttlecock position on the 2D minimap.",
+    ),
 ) -> None:
     """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
     cfg = PipelineConfig(
@@ -129,6 +139,8 @@ def analyze(
         video_encoder=encoder,
         court_overlay_alpha=court_alpha,
         generate_heatmap=heatmap,
+        enable_pose=pose,
+        show_minimap_shuttle=minimap_shuttle,
         enable_scoring=enable_scoring,
         player_names={
             "Near-1": near1,
@@ -204,6 +216,11 @@ def render_cmd(
         "--update-json/--no-update-json",
         help="Save updated player_names (or recleaned shuttle track) back to match_analysis.json.",
     ),
+    minimap_shuttle: bool = typer.Option(
+        False,
+        "--minimap-shuttle/--no-minimap-shuttle",
+        help="Draw experimental 3D shuttlecock position on the 2D minimap.",
+    ),
 ) -> None:
     """Re-render annotated.mp4 (and heatmap.png) from an existing match_analysis.json without re-tracking."""
     analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
@@ -218,6 +235,7 @@ def render_cmd(
         cleaned = clean_shuttle_track(
             analysis.shuttle_track,
             frame_players=analysis.frame_players,
+            audio_hits=analysis.audio_hits,
         )
         analysis.shuttle_track = reconstruct_shuttle_3d_track(
             cleaned,
@@ -225,10 +243,12 @@ def render_cmd(
             analysis.calibration,
         )
         after_vis = sum(1 for p in analysis.shuttle_track if p.visible)
+        n_interp = sum(1 for p in analysis.shuttle_track if p.visible and p.interpolated)
         with_3d = sum(1 for p in analysis.shuttle_track if p.visible and p.court_xy is not None)
+        delta_vis = after_vis - before_vis
         typer.echo(
             f"Recleaned shuttle track: {before_vis} -> {after_vis} visible frames "
-            f"(removed {before_vis - after_vis} false positives, 3D minimap coverage {with_3d}/{after_vis})"
+            f"(net {delta_vis:+d}, interpolated {n_interp}, 3D minimap coverage {with_3d}/{after_vis})"
         )
         changed = True
 
@@ -255,6 +275,7 @@ def render_cmd(
         show_score_hud=show_score_hud,
         player_names=names,
         court_overlay_alpha=court_alpha,
+        show_minimap_shuttle=minimap_shuttle,
         verbose=True,
     )
     typer.echo(f"Saved annotated video -> {out_path}")

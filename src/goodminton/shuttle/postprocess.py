@@ -7,7 +7,7 @@ from collections import Counter
 import numpy as np
 from scipy.signal import savgol_filter
 
-from goodminton.core.types import FramePlayers, ShuttlePoint
+from goodminton.core.types import AudioHit, FramePlayers, ShuttlePoint
 
 
 def _clear_point(pt: ShuttlePoint) -> None:
@@ -16,6 +16,7 @@ def _clear_point(pt: ShuttlePoint) -> None:
     pt.y = None
     pt.confidence = 0.0
     pt.interpolated = False
+    pt.corridor_rescued = False
     pt.court_xy = None
     pt.height_m = None
 
@@ -170,6 +171,173 @@ def _drop_quadratic_outliers(pts: list[ShuttlePoint], max_resid_px: float = 22.0
     return kept if len(kept) >= 2 else pts
 
 
+def _fit_boundary_velocity(pts: list[ShuttlePoint], at_frame: int) -> tuple[float, float]:
+    """Estimate (vx, vy) px/frame at `at_frame` from local boundary observations."""
+    t = np.array([p.frame_idx - at_frame for p in pts], dtype=np.float64)
+    xs = np.array([float(p.x) for p in pts], dtype=np.float64)  # type: ignore[arg-type]
+    ys = np.array([float(p.y) for p in pts], dtype=np.float64)  # type: ignore[arg-type]
+    deg = 2 if len(pts) >= 3 else 1
+    cx = np.polyfit(t, xs, deg)
+    cy = np.polyfit(t, ys, deg)
+    return float(np.polyval(np.polyder(cx), 0.0)), float(np.polyval(np.polyder(cy), 0.0))
+
+
+def _point_in_player_reach(
+    px: float,
+    py: float,
+    f_idx: int,
+    players_by_frame: dict[int, list],
+) -> bool:
+    for pl in players_by_frame.get(f_idx, ()):
+        x1, y1, x2, y2 = pl.bbox_xyxy
+        if (x1 - 50.0) <= px <= (x2 + 50.0) and (y1 - 80.0) <= py <= (y2 + 30.0):
+            return True
+    return False
+
+
+def _bridge_ballistic_shot_gaps(
+    cleaned_shots: list[list[ShuttlePoint]],
+    by_frame: dict[int, ShuttlePoint],
+    players_by_frame: dict[int, list],
+    audio_hits: list[AudioHit] | None = None,
+    bridge_max_gap: int = 18,
+) -> None:
+    """Bridge cross-tracklet white-background dropouts when physics matches a single free flight."""
+    if bridge_max_gap < 1 or len(cleaned_shots) < 2:
+        return
+
+    ordered_shots = sorted((s for s in cleaned_shots if len(s) >= 2), key=lambda s: s[0].frame_idx)
+    audio_times = sorted(float(ah.timestamp_s) for ah in audio_hits) if audio_hits else []
+
+    for shot_a, shot_b in zip(ordered_shots, ordered_shots[1:]):
+        fa = shot_a[-1].frame_idx
+        fb = shot_b[0].frame_idx
+        gap = fb - fa - 1
+        if not (1 <= gap <= bridge_max_gap):
+            continue
+
+        pre = [p for p in shot_a[-5:] if (fa - p.frame_idx) <= 8]
+        post = [p for p in shot_b[:5] if (p.frame_idx - fb) <= 8]
+        if len(pre) < 2 or len(post) < 2:
+            continue
+
+        t_span = float(fb - fa)
+        xa, ya = float(shot_a[-1].x), float(shot_a[-1].y)  # type: ignore[arg-type]
+        xb, yb = float(shot_b[0].x), float(shot_b[0].y)  # type: ignore[arg-type]
+        chord = float(np.hypot(xb - xa, yb - ya))
+        if chord > 165.0 * t_span:
+            continue
+
+        try:
+            vxa, vya = _fit_boundary_velocity(pre, fa)
+            vxb, vyb = _fit_boundary_velocity(post, fb)
+        except Exception:
+            continue
+
+        # Kinematic sanity: reject horizontal flips, floor/racket rebounds, and post-gap horizontal surges
+        if abs(vxa) > 4.0 and abs(vxb) > 4.0 and (vxa * vxb) < 0.0:
+            continue
+        if vya > 4.0 and vyb < -2.0:
+            continue
+        if gap >= 4 and abs(vxb) > max(14.0, 1.50 * abs(vxa)):
+            continue
+
+        pts = pre + post
+        t = np.array([p.frame_idx - fa for p in pts], dtype=np.float64)
+        xs = np.array([float(p.x) for p in pts], dtype=np.float64)  # type: ignore[arg-type]
+        ys = np.array([float(p.y) for p in pts], dtype=np.float64)  # type: ignore[arg-type]
+
+        try:
+            qx = np.polyfit(t, xs, 2)
+            qy = np.polyfit(t, ys, 2)
+        except Exception:
+            continue
+
+        ax_q = 2.0 * float(qx[0])
+        ay_q = 2.0 * float(qy[0])
+        if not (-1.2 <= ay_q <= 10.0) or abs(ax_q) > 8.0:
+            continue
+
+        rms_q = float(np.sqrt(np.mean((xs - np.polyval(qx, t)) ** 2 + (ys - np.polyval(qy, t)) ** 2)))
+        fx, fy, rms = qx, qy, rms_q
+
+        if len(pre) >= 3 and len(post) >= 3 and gap >= 3:
+            try:
+                cx = np.polyfit(t, xs, 3)
+                cy = np.polyfit(t, ys, 3)
+                rms_c = float(
+                    np.sqrt(np.mean((xs - np.polyval(cx, t)) ** 2 + (ys - np.polyval(cy, t)) ** 2))
+                )
+                ts_m = np.arange(1, gap + 1, dtype=np.float64)
+                dev = float(
+                    np.max(
+                        np.hypot(
+                            np.polyval(cx, ts_m) - np.polyval(qx, ts_m),
+                            np.polyval(cy, ts_m) - np.polyval(qy, ts_m),
+                        )
+                    )
+                )
+                cy_dd = np.polyval(np.polyder(cy, 2), ts_m)
+                if rms_c <= rms_q + 0.5 and dev <= max(35.0, 3.5 * gap) and float(np.min(cy_dd)) >= -2.5:
+                    fx, fy, rms = cx, cy, rms_c
+            except Exception:
+                pass
+
+        max_rms = 9.5 if gap < 8 else 11.0
+        if rms > max_rms:
+            continue
+
+        v_avg_x, v_avg_y = (xb - xa) / t_span, (yb - ya) / t_span
+        vel_err = float(np.hypot(0.5 * (vxa + vxb) - v_avg_x, 0.5 * (vya + vyb) - v_avg_y)) * t_span
+        if vel_err > max(32.0, 4.5 * t_span):
+            continue
+
+        spda, spdb = float(np.hypot(vxa, vya)), float(np.hypot(vxb, vyb))
+        ang = 0.0
+        if spda > 5.0 and spdb > 5.0:
+            cos_a = float(np.clip((vxa * vxb + vya * vyb) / (spda * spdb), -1.0, 1.0))
+            ang = float(np.degrees(np.arccos(cos_a)))
+
+        if audio_times and ang > 25.0:
+            t_a = float(shot_a[-1].timestamp_s) + 0.03
+            t_b = float(shot_b[0].timestamp_s) - 0.03
+            if any(t_a < at < t_b for at in audio_times):
+                continue
+
+        is_clear_apex = vya < -1.5 and vyb > 1.5 and ay_q > 0.15
+        if ang > 40.0 and not is_clear_apex and players_by_frame:
+            if any(
+                _point_in_player_reach(
+                    float(np.polyval(fx, step)),
+                    float(np.polyval(fy, step)),
+                    fa + step,
+                    players_by_frame,
+                )
+                for step in range(1, gap + 1)
+            ):
+                continue
+
+        ex0 = xa - float(np.polyval(fx, 0.0))
+        ey0 = ya - float(np.polyval(fy, 0.0))
+        ex1 = xb - float(np.polyval(fx, t_span))
+        ey1 = yb - float(np.polyval(fy, t_span))
+        fill_conf = round(float(0.70 * min(shot_a[-1].confidence, shot_b[0].confidence)), 4)
+
+        for step in range(1, gap + 1):
+            f_mid = fa + step
+            dst_mid = by_frame.get(f_mid)
+            if dst_mid is not None and not dst_mid.visible:
+                u = step / t_span
+                x_fill = float(np.polyval(fx, step)) + (1.0 - u) * ex0 + u * ex1
+                y_fill = float(np.polyval(fy, step)) + (1.0 - u) * ey0 + u * ey1
+                dst_mid.x = round(x_fill, 2)
+                dst_mid.y = round(y_fill, 2)
+                dst_mid.confidence = fill_conf
+                dst_mid.visible = True
+                dst_mid.interpolated = True
+                dst_mid.corridor_rescued = False
+
+
 def clean_shuttle_track(
     points: list[ShuttlePoint],
     frame_players: list[FramePlayers] | None = None,
@@ -184,6 +352,8 @@ def clean_shuttle_track(
     min_tracklet_span_px: float = 28.0,
     body_min_conf: float = 0.58,
     interp_max_gap: int = 3,
+    audio_hits: list[AudioHit] | None = None,
+    bridge_max_gap: int = 18,
 ) -> list[ShuttlePoint]:
     """Clean shuttle FPs, separate ping-pong zig-zags via ballistic tracking, smooth shots, and bridge gaps."""
     del tracklet_max_step_px
@@ -193,9 +363,9 @@ def clean_shuttle_track(
     cleaned = [p.model_copy() for p in points]
     by_frame: dict[int, ShuttlePoint] = {p.frame_idx: p for p in cleaned}
 
-    # 0. Strip stale interpolations and detections below confidence floor
+    # 0. Strip stale interpolations and detections below confidence floor (preserving corridor-rescued points)
     for pt in cleaned:
-        if pt.interpolated or pt.confidence < min_conf:
+        if pt.interpolated or (pt.confidence < min_conf and not pt.corridor_rescued):
             _clear_point(pt)
 
     # 1a. Local static suppression (e.g. ceiling lights / wall pinholes / court reflections)
@@ -380,6 +550,7 @@ def clean_shuttle_track(
         _clear_point(pt)
 
     # 5. Within-shot quadratic outlier rejection, Savitzky-Golay smoothing & ballistic gap interpolation
+    cleaned_shots: list[list[ShuttlePoint]] = []
     for shot in kept_shots:
         shot_clean = _drop_quadratic_outliers(shot, max_resid_px=22.0)
         if len(shot_clean) < 2:
@@ -396,6 +567,7 @@ def clean_shuttle_track(
                 xs = savgol_filter(xs, window_length=win, polyorder=2)
                 ys = savgol_filter(ys, window_length=win, polyorder=2)
 
+        obs_shot_pts: list[ShuttlePoint] = []
         for i in range(len(shot_clean)):
             f_i = int(fs[i])
             dst = by_frame.get(f_i)
@@ -405,11 +577,17 @@ def clean_shuttle_track(
                 dst.confidence = round(float(cs[i]), 4)
                 dst.visible = True
                 dst.interpolated = False
+                dst.corridor_rescued = bool(shot_clean[i].corridor_rescued)
+                obs_shot_pts.append(dst)
 
             if i + 1 < len(shot_clean):
                 gap = int(fs[i + 1] - fs[i]) - 1
                 if 1 <= gap <= interp_max_gap:
-                    if min(cs[i], cs[i + 1]) < 0.45:
+                    if (
+                        min(cs[i], cs[i + 1]) < 0.45
+                        and not shot_clean[i].corridor_rescued
+                        and not shot_clean[i + 1].corridor_rescued
+                    ):
                         continue
                     dist = float(np.hypot(xs[i + 1] - xs[i], ys[i + 1] - ys[i]))
                     if dist > 150.0 * (gap + 1):
@@ -430,5 +608,17 @@ def clean_shuttle_track(
                             dst_mid.confidence = fill_conf
                             dst_mid.visible = True
                             dst_mid.interpolated = True
+                            dst_mid.corridor_rescued = False
+        if len(obs_shot_pts) >= 2:
+            cleaned_shots.append(obs_shot_pts)
+
+    # 6. Physics-gated cross-tracklet ballistic gap bridging (e.g., white-wall dropouts)
+    _bridge_ballistic_shot_gaps(
+        cleaned_shots,
+        by_frame,
+        players_by_frame,
+        audio_hits=audio_hits,
+        bridge_max_gap=bridge_max_gap,
+    )
 
     return cleaned

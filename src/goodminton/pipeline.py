@@ -127,7 +127,7 @@ def run_analysis(
 
     # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
     eff_device = resolve_torch_device(cfg.device)
-    use_pose = cfg.enable_scoring if cfg.enable_pose is None else cfg.enable_pose
+    use_pose = bool(cfg.enable_pose)
     p_det: PlayerDetectorBackend = player_detector or YoloPosePlayerDetector(
         det_model_name=cfg.yolo_det_model,
         model_name=cfg.yolo_model,
@@ -301,6 +301,7 @@ def run_analysis(
         raw_shuttle,
         frame_players=frame_players,
         min_conf=cfg.tracknet_conf_threshold,
+        audio_hits=audio_hits,
     )
     shuttle_track = reconstruct_shuttle_3d_track(
         shuttle_track,
@@ -396,6 +397,7 @@ def run_analysis(
             show_score_hud=cfg.enable_scoring,
             player_names=cfg.player_names,
             court_overlay_alpha=cfg.court_overlay_alpha,
+            show_minimap_shuttle=cfg.show_minimap_shuttle,
             verbose=verbose,
         )
 
