@@ -10,6 +10,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from goodminton.analytics.playtime import cumulative_playtime_at
 from goodminton.calibration.court_model import (
     COURT_LENGTH_M,
     COURT_LINES_3D,
@@ -18,8 +19,8 @@ from goodminton.calibration.court_model import (
     NET_Y_M,
 )
 from goodminton.calibration.geometry import _sample_line_polyline, draw_court_overlay
-from goodminton.core.types import MatchAnalysis, PlayerDetection, ShotMetrics
-from goodminton.video.reader import VideoReader
+from goodminton.core.types import MatchAnalysis, PlayerDetection, PlaytimeSegment, ShotMetrics
+from goodminton.video.reader import VideoReader, probe_video
 
 
 _SLOT_COLORS: dict[str, tuple[int, int, int]] = {
@@ -205,6 +206,64 @@ def _fmt_duration(seconds: float) -> str:
     return f"{hrs}h{m:02d}m{s:02d}s"
 
 
+def _fmt_clock(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins:02d}:{s:02d}"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}:{m:02d}:{s:02d}"
+
+
+def _draw_playtime_badge(
+    frame: np.ndarray,
+    is_active: bool,
+    cum_play_s: float,
+    total_play_s: float,
+    seg_num: int,
+    total_segs: int,
+    top_y: int = 24,
+) -> None:
+    """Draw a compact top-left IN PLAY / IDLE pill with live cumulative playtime."""
+    h, w = frame.shape[:2]
+    x0, y0 = 16, top_y
+    pill_w = min(280, max(210, int(w * 0.25)))
+    pill_h = 54
+    if x0 + pill_w >= w or y0 + pill_h >= h:
+        return
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (x0, y0), (x0 + pill_w, y0 + pill_h), (15, 22, 28), -1)
+    cv2.addWeighted(overlay, 0.74, frame, 0.26, 0, frame)
+    border_col = (70, 230, 120) if is_active else (72, 88, 104)
+    cv2.rectangle(frame, (x0, y0), (x0 + pill_w, y0 + pill_h), border_col, 1, cv2.LINE_AA)
+
+    dot_col = (70, 230, 120) if is_active else (150, 168, 185)
+    status_txt = "IN PLAY" if is_active else "IDLE"
+    cv2.circle(frame, (x0 + 16, y0 + 19), 5, dot_col, -1, cv2.LINE_AA)
+    cv2.putText(
+        frame,
+        status_txt,
+        (x0 + 28, y0 + 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.54,
+        dot_col,
+        2,
+        cv2.LINE_AA,
+    )
+    clock_txt = f"Play {_fmt_clock(cum_play_s)} / {_fmt_clock(total_play_s)} (R{seg_num}/{total_segs})"
+    cv2.putText(
+        frame,
+        clock_txt,
+        (x0 + 12, y0 + 44),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        (228, 238, 246),
+        1,
+        cv2.LINE_AA,
+    )
+
+
 def _nvenc_is_usable() -> bool:
     """Verify h264_nvenc actually initializes on the host GPU (not merely listed by ffmpeg)."""
     try:
@@ -271,6 +330,7 @@ def render_annotated_video(
     player_names: dict[str, str] | None = None,
     court_overlay_alpha: float = 0.18,
     show_minimap_shuttle: bool = False,
+    show_playtime_hud: bool = True,
     verbose: bool = True,
 ) -> Path:
     """Render annotated MP4 with subtle court lines, player boxes, shuttle tail, and mini-map."""
@@ -477,6 +537,33 @@ def render_annotated_video(
                         cv2.LINE_AA,
                     )
 
+                if show_playtime_hud and analysis.playtime_segments:
+                    segs = analysis.playtime_segments
+                    total_play = (
+                        analysis.total_playtime_s
+                        if analysis.total_playtime_s > 0
+                        else sum(s.duration_s for s in segs)
+                    )
+                    is_active = False
+                    seg_num = 0
+                    for s_i, seg in enumerate(segs):
+                        if seg.start_s <= ts <= seg.end_s:
+                            is_active = True
+                            seg_num = s_i + 1
+                            break
+                        if ts > seg.end_s:
+                            seg_num = s_i + 1
+                    cum_play = cumulative_playtime_at(ts, segs)
+                    _draw_playtime_badge(
+                        canvas,
+                        is_active=is_active,
+                        cum_play_s=cum_play,
+                        total_play_s=total_play,
+                        seg_num=seg_num,
+                        total_segs=len(segs),
+                        top_y=96 if show_score_hud else 24,
+                    )
+
                 _draw_minimap(
                     canvas,
                     players,
@@ -517,5 +604,87 @@ def render_annotated_video(
             f"({rendered_frames / elapsed:.1f} fps) -> {out_path}",
             flush=True,
         )
+
+    return out_path
+
+
+def export_playtime_video(
+    video_path: str | Path,
+    output_mp4: str | Path,
+    segments: list[PlaytimeSegment],
+    video_encoder: str = "auto",
+    pad_s: float = 0.0,
+    verbose: bool = True,
+) -> Path:
+    """Export an upright H.264/AAC MP4 containing only active playtime segments."""
+    if not segments:
+        raise ValueError("Cannot export playtime video: no playtime segments provided.")
+
+    vpath = Path(video_path)
+    out_path = Path(output_mp4)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    meta = probe_video(vpath)
+    dur_max = meta.duration_s if meta.duration_s > 0 else max(s.end_s for s in segments) + pad_s
+
+    intervals: list[tuple[float, float]] = []
+    for seg in sorted(segments, key=lambda s: s.start_s):
+        a = max(0.0, float(seg.start_s) - max(0.0, pad_s))
+        b = min(dur_max, float(seg.end_s) + max(0.0, pad_s))
+        if b - a <= 1e-3:
+            continue
+        if intervals and a <= intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], b))
+        else:
+            intervals.append((a, b))
+
+    if not intervals:
+        raise ValueError("No non-empty playtime intervals remain after clamping.")
+
+    filter_lines: list[str] = []
+    concat_inputs: list[str] = []
+    for idx, (a, b) in enumerate(intervals):
+        filter_lines.append(f"[0:v]trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{idx}];")
+        if meta.has_audio:
+            filter_lines.append(f"[0:a]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[a{idx}];")
+            concat_inputs.append(f"[v{idx}][a{idx}]")
+        else:
+            concat_inputs.append(f"[v{idx}]")
+
+    n_seg = len(intervals)
+    if meta.has_audio:
+        filter_lines.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[outv][outa]")
+    else:
+        filter_lines.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=0[outv]")
+
+    enc_args = _select_video_encoder_args(video_encoder)
+    enc_name = enc_args[1] if len(enc_args) > 1 else video_encoder
+    total_out_s = sum(b - a for a, b in intervals)
+    if verbose:
+        print(
+            f"[TrimIdle] Exporting {n_seg} active segments ({_fmt_duration(total_out_s)}) "
+            f"with {enc_name} -> {out_path}",
+            flush=True,
+        )
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        str(vpath),
+        "-filter_complex",
+        "\n".join(filter_lines),
+        "-map",
+        "[outv]",
+    ]
+    if meta.has_audio:
+        cmd.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
+    cmd.extend(enc_args)
+    cmd.extend(["-movflags", "+faststart", str(out_path)])
+
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg trim-idle failed (exit {proc.returncode}): {proc.stderr}")
 
     return out_path

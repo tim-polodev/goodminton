@@ -101,4 +101,40 @@ def export_match_analysis(analysis: MatchAnalysis, output_dir: str | Path) -> di
                     ]
                 )
 
-    return {"json": json_path, "rallies_csv": rallies_csv, "shots_csv": shots_csv}
+    out: dict[str, Path] = {"json": json_path, "rallies_csv": rallies_csv, "shots_csv": shots_csv}
+    if analysis.playtime_segments:
+        playtime_csv = out_dir / "playtime.csv"
+        with playtime_csv.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    "segment_idx",
+                    "start_s",
+                    "end_s",
+                    "duration_s",
+                    "start_frame",
+                    "end_frame",
+                    "audio_hit_count",
+                    "peak_player_speed_mps",
+                    "shuttle_visible_ratio",
+                    "confidence",
+                ]
+            )
+            for seg in analysis.playtime_segments:
+                writer.writerow(
+                    [
+                        seg.segment_idx,
+                        seg.start_s,
+                        seg.end_s,
+                        seg.duration_s,
+                        seg.start_frame,
+                        seg.end_frame,
+                        seg.audio_hit_count,
+                        seg.peak_player_speed_mps,
+                        seg.shuttle_visible_ratio,
+                        seg.confidence,
+                    ]
+                )
+        out["playtime_csv"] = playtime_csv
+
+    return out

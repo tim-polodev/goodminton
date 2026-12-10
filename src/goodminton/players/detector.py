@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from goodminton.calibration.court_model import NET_Y_M
@@ -25,11 +26,32 @@ def _compute_roi(
     pad_x: int = 40,
     pad_y: int = 40,
 ) -> tuple[int, int, int, int]:
-    proj = project_3d_to_pixel(cal, np.asarray(pts_3d, dtype=np.float64))
-    x0 = max(0, int(np.floor(np.min(proj[:, 0]))) - pad_x)
-    x1 = min(w, int(np.ceil(np.max(proj[:, 0]))) + pad_x)
-    y0 = max(0, int(np.floor(np.min(proj[:, 1]))) - pad_y)
-    y1 = min(h, int(np.ceil(np.max(proj[:, 1]))) + pad_y)
+    arr = np.asarray(pts_3d, dtype=np.float64)
+    rmat, _ = cv2.Rodrigues(np.asarray(cal.rvec, dtype=np.float64).reshape(3, 1))
+    tvec = np.asarray(cal.tvec, dtype=np.float64).reshape(3, 1)
+    cam_pts = (rmat @ arr.T + tvec).T
+    in_front = cam_pts[:, 2] > 0.25
+    if not np.any(in_front):
+        return 0, 0, w, h
+
+    proj_front = project_3d_to_pixel(cal, arr[in_front])
+    xs: list[float] = [float(v) for v in proj_front[:, 0] if np.isfinite(v)]
+    ys: list[float] = [float(v) for v in proj_front[:, 1] if np.isfinite(v)]
+
+    # Probe points behind the camera plane lie on the near edge of the frame;
+    # extend the ROI to the left/right/bottom frame border instead of collapsing.
+    for pt_3d, ok in zip(arr, in_front):
+        if not ok:
+            xs.append(0.0 if float(pt_3d[0]) <= 3.05 else float(w))
+            ys.append(float(h))
+
+    if not xs or not ys:
+        return 0, 0, w, h
+
+    x0 = max(0, int(np.floor(min(xs))) - pad_x)
+    x1 = min(w, int(np.ceil(max(xs))) + pad_x)
+    y0 = max(0, int(np.floor(min(ys))) - pad_y)
+    y1 = min(h, int(np.ceil(max(ys))) + pad_y)
     if (x1 - x0) < 64 or (y1 - y0) < 64:
         return 0, 0, w, h
     return x0, y0, x1, y1
@@ -47,8 +69,8 @@ class YoloPosePlayerDetector:
         iou: float = 0.78,
         imgsz: int = 960,
         far_imgsz: int = 960,
-        runoff_x_m: float = 1.4,
-        runoff_y_m: float = 2.0,
+        runoff_x_m: float = 0.95,
+        runoff_y_m: float = 1.2,
         max_per_side: int = 2,
         max_occlusion_frames: int = 75,
         model_cache_dir: Path | None = None,
@@ -103,11 +125,16 @@ class YoloPosePlayerDetector:
         court_roi = _compute_roi(
             cal,
             [
-                [-1.6, -2.0, 0.0],
-                [7.7, -2.0, 0.0],
-                [-1.6, 14.8, 0.0],
-                [7.7, 14.8, 0.0],
+                [-1.1, -1.2, 0.0],
+                [7.2, -1.2, 0.0],
+                [0.0, 0.0, 0.0],
+                [6.1, 0.0, 0.0],
+                [0.0, 3.35, 0.0],
+                [6.1, 3.35, 0.0],
+                [-1.1, 14.6, 0.0],
+                [7.2, 14.6, 0.0],
                 [0.0, 0.0, 2.6],
+                [6.1, 0.0, 2.6],
                 [6.1, 13.4, 2.6],
             ],
             w,
@@ -118,17 +145,17 @@ class YoloPosePlayerDetector:
         far_roi = _compute_roi(
             cal,
             [
-                [-1.4, 6.0, 0.0],
-                [7.5, 6.0, 0.0],
-                [-1.4, 14.8, 0.0],
-                [7.5, 14.8, 0.0],
+                [-1.1, 6.0, 0.0],
+                [7.2, 6.0, 0.0],
+                [-1.1, 14.6, 0.0],
+                [7.2, 14.6, 0.0],
                 [0.0, 6.7, 2.5],
                 [6.1, 13.4, 2.5],
             ],
             w,
             h,
-            pad_x=60,
-            pad_y=50,
+            pad_x=45,
+            pad_y=45,
         )
         self._cached_rois = (key, court_roi, far_roi)
         return court_roi, far_roi

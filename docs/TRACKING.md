@@ -175,7 +175,26 @@ flowchart LR
 - **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
   - Prints flushed (`flush=True`) stage banners (`[1/6]` probe, `[2/6]` median background, `[3/6]` calibration, `[Audio]` skipped/active, `[4/6]` tracking including `device`, `pose`, `fp16`, `tracknet` provider, and `batch`, `[5/6]` refinement, `[6/6]` export) plus `[Track]` and `[Render]` progress every ~5 seconds with frame count, percentage, processing `fps`, elapsed time, and ETA.
 - **Hardware Video Encoding (`_select_video_encoder_args`)**: Selects `h264_videotoolbox` on macOS, probes `h264_nvenc` via a 1-frame runtime test (`_nvenc_is_usable()`) on CUDA hosts, and falls back to multi-threaded `libx264` (`--encoder auto|videotoolbox|nvenc|libx264`). See [COLAB.md](COLAB.md) for the Google Colab GPU workflow.
-- **Court Movement Heatmap (`src/goodminton/viz/heatmap.py`)**: Automatically renders a 5-panel calibrated BWF court density dashboard (`All Players` + `Near-1`, `Near-2`, `Far-1`, `Far-2`) as `heatmap.png` during `goodminton analyze` (`--heatmap/--no-heatmap`), showing movement distance, avg/max speeds, average base centroid, and a `TURBO` density colorbar (downweighting `is_occluded` holds `0.25×` and applying Gaussian KDE `sigma_m = 0.42 m`). Can also be generated standalone from any saved `match_analysis.json` via `goodminton heatmap <match_analysis.json> [--split] [--sigma-m ...]`.
+- **Court Movement Heatmap (`src/goodminton/viz/heatmap.py`)**: Automatically renders a 5-panel calibrated BWF court density dashboard (`All Players` + `Near-1`, `Near-2`, `Far-1`, `Far-2`) as `heatmap.png` during `goodminton analyze` (`--heatmap/--no-heatmap`), showing movement distance, avg/max speeds, average base centroid, and a `TURBO` density colorbar (downweighting `is_occluded` holds `0.25×` and applying Gaussian KDE `sigma_m = 0.42 m`). By default (`--playtime-heatmap` / `--playtime-only`), density and distance/speed stats are computed **only over active playtime** (without bridging idle gaps across rallies); pass `--full-heatmap` or `--all-frames` to include idle frames. Can also be generated standalone from any saved `match_analysis.json` via `goodminton heatmap <match_analysis.json> [--split] [--sigma-m ...] [--recompute-playtime]`.
+
+---
+
+## 6b. Active Playtime Tracking & Idle Trimming (`src/goodminton/analytics/playtime.py`)
+
+Independent of experimental scoring (`--enable-scoring`), `detect_playtime` separates active rallies from idle breaks (serve preparation, shuttle retrieval, between-point rest) so heatmaps, movement stats, annotated HUD badges, and trimmed exports reflect real playtime:
+
+1. **FPS-Agnostic Multimodal Scoring (`0.2 s` bins)**:
+   - **Tier 1 (`tier1_full`)**: Fuses TrackNetV3 shuttle visibility (with idle toss-back damping), 48 kHz acoustic hit rate + floor-anchored `1.5–8 kHz` transient flux, and player burst kinematics (`speed > 1.5 m/s` + opposing-team acceleration).
+   - **Tier 2 (`tier2_audio_player` / `tier2_shuttle_player`)**: Automatically activates for fast `--sample-fps 5 --shuttle-backend none` runs (fusing 48 kHz audio + interpolated player kinematics) or silent shuttle-only videos.
+   - **Tier 3 (`tier3_player_only`)**: Fallback using player speed/acceleration bursts alone.
+2. **2-State Viterbi Core + Physics-Aware Boundary Snapping**:
+   - Decodes `IDLE <-> PLAY` transitions with hysteresis and merges tiny `< 1.8 s` mid-rally gaps.
+   - Snaps rally starts backward to first shuttle launch / serve audio / pre-serve speed trough, snaps rally ends forward to last valid flight/hit while pruning post-point shuttle pass-backs, and filters stray noise/toss-back blips.
+3. **Outputs & CLI**:
+   - Persists `playtime_segments`, `total_playtime_s`, `total_idle_s`, `playtime_ratio`, `playtime_method` in `match_analysis.json` and exports `playtime.csv`.
+   - Draws a live `IN PLAY` / `IDLE` pill with cumulative playtime (`Play mm:ss / mm:ss`) in `annotated.mp4` (`--show-playtime-hud/--hide-playtime-hud`).
+   - Run `goodminton heatmap <json> --recompute-playtime` or `goodminton render <video> <json> --recompute-playtime` to compute playtime offline on existing analyses without re-running YOLO/TrackNet.
+   - Run `goodminton trim-idle <video> <json> [-o out.mp4]` (or `goodminton analyze ... --export-playtime`) to render an upright H.264/AAC MP4 containing only active playtime.
 
 ---
 

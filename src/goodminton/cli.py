@@ -10,6 +10,7 @@ import cv2
 import typer
 import uvicorn
 
+from goodminton.analytics.playtime import recompute_playtime_for_analysis
 from goodminton.calibration.auto_detect import auto_detect_court
 from goodminton.calibration.geometry import draw_court_overlay
 from goodminton.core.config import PipelineConfig
@@ -19,7 +20,7 @@ from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
 from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.video.reader import extract_clip, extract_median_frame, probe_video
 from goodminton.viz.heatmap import render_player_heatmap
-from goodminton.viz.renderer import render_annotated_video
+from goodminton.viz.renderer import export_playtime_video, render_annotated_video
 from goodminton.web.app import create_calibration_app
 
 app = typer.Typer(help="Goodminton — AI badminton match video analyzer.")
@@ -135,6 +136,21 @@ def analyze(
         "--minimap-shuttle/--no-minimap-shuttle",
         help="Draw experimental 3D shuttlecock position on the 2D minimap.",
     ),
+    playtime: bool = typer.Option(
+        True,
+        "--playtime/--no-playtime",
+        help="Segment active playtime vs idle breaks (independent of --enable-scoring).",
+    ),
+    playtime_heatmap: bool = typer.Option(
+        True,
+        "--playtime-heatmap/--full-heatmap",
+        help="Filter heatmap and movement stats to active playtime only.",
+    ),
+    export_playtime: bool = typer.Option(
+        False,
+        "--export-playtime",
+        help="Also export a trimmed MP4 (<stem>_playtime.mp4) with idle time removed.",
+    ),
 ) -> None:
     """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
     player_names = {
@@ -154,6 +170,8 @@ def analyze(
         enable_pose=pose,
         show_minimap_shuttle=minimap_shuttle,
         enable_scoring=enable_scoring,
+        enable_playtime=playtime,
+        playtime_heatmap_only=playtime_heatmap,
         player_names=player_names,
     )
     analysis = run_analysis(
@@ -165,17 +183,33 @@ def analyze(
         duration_s=duration,
         render_video=render_video,
     )
+    if export_playtime and analysis.playtime_segments:
+        pt_mp4 = output_dir / f"{video.stem}_playtime.mp4"
+        export_playtime_video(
+            video,
+            pt_mp4,
+            analysis.playtime_segments,
+            video_encoder=encoder,
+        )
+        typer.echo(f"Saved play-only video -> {pt_mp4}")
+
+    pt_msg = (
+        f"playtime={analysis.total_playtime_s:.1f}s ({100.0 * analysis.playtime_ratio:.1f}%), "
+        f"playtime_rallies={len(analysis.playtime_segments)}"
+        if analysis.playtime_segments
+        else "playtime=none"
+    )
     if enable_scoring:
         typer.echo(
             f"Analysis complete: rallies={analysis.rally_count}, "
             f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
-            f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, "
+            f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, {pt_msg}, "
             f"outputs={output_dir}"
         )
     else:
         typer.echo(
             f"Analysis complete: frames={len(analysis.frame_players)}, "
-            f"players={cfg.player_names}, outputs={output_dir}"
+            f"{pt_msg}, players={cfg.player_names}, outputs={output_dir}"
         )
 
 
@@ -228,6 +262,21 @@ def render_cmd(
         "--minimap-shuttle/--no-minimap-shuttle",
         help="Draw experimental 3D shuttlecock position on the 2D minimap.",
     ),
+    show_playtime_hud: bool = typer.Option(
+        True,
+        "--show-playtime-hud/--hide-playtime-hud",
+        help="Draw live IN PLAY / IDLE badge and playtime clock.",
+    ),
+    playtime_heatmap: bool = typer.Option(
+        True,
+        "--playtime-heatmap/--full-heatmap",
+        help="Filter regenerated heatmap to active playtime only.",
+    ),
+    recompute_playtime: bool = typer.Option(
+        False,
+        "--recompute-playtime",
+        help="Recompute active playtime segments from saved tracks + source audio before rendering.",
+    ),
 ) -> None:
     """Re-render annotated.mp4 (and heatmap.png) from an existing match_analysis.json without re-tracking."""
     analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
@@ -259,6 +308,15 @@ def render_cmd(
         )
         changed = True
 
+    if recompute_playtime:
+        recompute_playtime_for_analysis(analysis, video_path=video)
+        typer.echo(
+            f"Playtime: {len(analysis.playtime_segments)} rallies, "
+            f"{analysis.total_playtime_s:.1f}s ({100.0 * analysis.playtime_ratio:.1f}%) "
+            f"[{analysis.playtime_method}]"
+        )
+        changed = True
+
     if names != analysis.player_names:
         analysis.player_names = names
         changed = True
@@ -269,7 +327,13 @@ def render_cmd(
     out_mp4 = output or (analysis_json.parent / "annotated.mp4")
     if heatmap:
         h_out = out_mp4.parent / "heatmap.png"
-        render_player_heatmap(analysis, h_out, player_names=names, video_path=video)
+        render_player_heatmap(
+            analysis,
+            h_out,
+            player_names=names,
+            video_path=video,
+            playtime_only=playtime_heatmap,
+        )
         typer.echo(f"Saved heatmap -> {h_out}")
 
     out_path = render_annotated_video(
@@ -283,6 +347,7 @@ def render_cmd(
         player_names=names,
         court_overlay_alpha=court_alpha,
         show_minimap_shuttle=minimap_shuttle,
+        show_playtime_hud=show_playtime_hud,
         verbose=True,
     )
     typer.echo(f"Saved annotated video -> {out_path}")
@@ -324,9 +389,34 @@ def heatmap_cmd(
     near2: Optional[str] = typer.Option(None, "--near2", help="Override Near-2 display name."),
     far1: Optional[str] = typer.Option(None, "--far1", help="Override Far-1 display name."),
     far2: Optional[str] = typer.Option(None, "--far2", help="Override Far-2 display name."),
+    playtime_only: bool = typer.Option(
+        True,
+        "--playtime-only/--all-frames",
+        help="Compute heatmap and player movement stats only over active playtime segments.",
+    ),
+    recompute_playtime: bool = typer.Option(
+        False,
+        "--recompute-playtime",
+        help="Recompute active playtime segments from saved tracks + source audio first.",
+    ),
+    update_json: bool = typer.Option(
+        True,
+        "--update-json/--no-update-json",
+        help="Persist recomputed playtime segments back to match_analysis.json.",
+    ),
 ) -> None:
     """Render a BWF court movement heatmap from an existing match_analysis.json."""
     analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
+    if recompute_playtime:
+        recompute_playtime_for_analysis(analysis, video_path=video)
+        typer.echo(
+            f"Playtime: {len(analysis.playtime_segments)} rallies, "
+            f"{analysis.total_playtime_s:.1f}s ({100.0 * analysis.playtime_ratio:.1f}%) "
+            f"[{analysis.playtime_method}]"
+        )
+        if update_json:
+            analysis_json.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
     out_path = output or (analysis_json.parent / "heatmap.png")
     names = {} if no_names else dict(analysis.player_names)
     for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
@@ -340,9 +430,68 @@ def heatmap_cmd(
         sigma_m=sigma_m,
         split_players=split,
         video_path=video,
+        playtime_only=playtime_only,
     )
     for tag, p in outputs.items():
         typer.echo(f"Saved {tag} heatmap -> {p}")
+
+
+@app.command("trim-idle")
+def trim_idle_cmd(
+    video: Path = typer.Argument(..., help="Input video path."),
+    analysis_json: Path = typer.Argument(..., help="Existing match_analysis.json path."),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output play-only MP4 path (default: <json_dir>/<video_stem>_playtime.mp4).",
+    ),
+    recompute_playtime: bool = typer.Option(
+        False,
+        "--recompute-playtime",
+        help="Recompute active playtime segments even if already present in JSON.",
+    ),
+    pad_s: float = typer.Option(
+        0.0,
+        "--pad-s",
+        min=0.0,
+        max=3.0,
+        help="Optional padding (s) before/after each active segment.",
+    ),
+    encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
+    update_json: bool = typer.Option(
+        True,
+        "--update-json/--no-update-json",
+        help="Persist newly computed playtime segments back to match_analysis.json.",
+    ),
+) -> None:
+    """Export a play-only MP4 with idle breaks between rallies removed."""
+    analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
+    if recompute_playtime or not analysis.playtime_segments:
+        recompute_playtime_for_analysis(analysis, video_path=video)
+        if update_json:
+            analysis_json.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
+    if not analysis.playtime_segments:
+        typer.echo("No active playtime segments detected; nothing to export.", err=True)
+        raise typer.Exit(code=1)
+
+    out_mp4 = output or (analysis_json.parent / f"{video.stem}_playtime.mp4")
+    out_path = export_playtime_video(
+        video,
+        out_mp4,
+        analysis.playtime_segments,
+        video_encoder=encoder,
+        pad_s=pad_s,
+        verbose=True,
+    )
+    orig_s = analysis.video.duration_s or (analysis.total_playtime_s + analysis.total_idle_s)
+    saved_pct = (100.0 * max(0.0, orig_s - analysis.total_playtime_s) / orig_s) if orig_s > 0 else 0.0
+    typer.echo(
+        f"Exported {len(analysis.playtime_segments)} active segments: "
+        f"{analysis.total_playtime_s:.1f}s / {orig_s:.1f}s "
+        f"(saved {saved_pct:.1f}% idle time) -> {out_path}"
+    )
 
 
 @app.command("eval")

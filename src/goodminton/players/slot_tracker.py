@@ -159,6 +159,13 @@ def appearance_distance(
     return w_u * d_upper + w_l * d_lower
 
 
+def _court_outside_margin(xy: tuple[float, float] | np.ndarray) -> float:
+    """Euclidean distance (meters) outside the BWF doubles court rectangle; 0.0 if inside."""
+    dx = max(0.0, -float(xy[0]), float(xy[0]) - COURT_WIDTH_M)
+    dy = max(0.0, -float(xy[1]), float(xy[1]) - COURT_LENGTH_M)
+    return float(np.hypot(dx, dy))
+
+
 def _expected_person_height_px(
     cal: CalibrationData, cx: float, cy: float, height_m: float = 1.70
 ) -> float | None:
@@ -185,6 +192,7 @@ class _SlotState:
     speed_mps: float = 0.0
     last_seen_t: float = 0.0
     missed_frames: int = 0
+    off_court_frames: int = 0
     clean_hits: int = 0
     anchor_sum: np.ndarray | None = None
     anchor_count: int = 0
@@ -211,8 +219,8 @@ class DoublesSlotTracker:
 
     def __init__(
         self,
-        runoff_x_m: float = 1.4,
-        runoff_y_m: float = 2.0,
+        runoff_x_m: float = 0.95,
+        runoff_y_m: float = 1.2,
         max_per_side: int = 2,
         max_occlusion_frames: int = 75,
     ) -> None:
@@ -630,6 +638,8 @@ class DoublesSlotTracker:
                         preds[s.slot_label] = (xy_pred, bbox_pred)
 
             init_slots = [s for s in slots if s.initialized]
+            slot_by_label = {s.slot_label: s for s in init_slots}
+            slot_match: dict[str, int] = {}
             matched_slots: set[str] = set()
             matched_cands: set[int] = set()
 
@@ -658,6 +668,7 @@ class DoublesSlotTracker:
                         w_pos, w_app, w_iou = 0.65, 1.40, 0.45
 
                     s_hist = s.effective_hist()
+                    slot_out = _court_outside_margin(s.xy)
                     for ci, c in enumerate(cands):
                         det_c: RawPersonDetection = c["det"]
                         bx1, by1, bx2, by2 = det_c.bbox_xyxy
@@ -691,11 +702,21 @@ class DoublesSlotTracker:
                         d_app = appearance_distance(
                             s_hist, c["hist"], team=team, weights=app_weights  # type: ignore[arg-type]
                         )
-                        eff_gate = (
-                            4.5
-                            if (d_app < 0.22 and len(cands) <= 2 and s.missed_frames > 0)
-                            else pos_gate
-                        )
+                        cand_out = _court_outside_margin(xy_cand)
+                        if (
+                            d_app < 0.22
+                            and len(cands) <= 2
+                            and s.missed_frames >= 5
+                            and cand_out <= 0.35
+                        ):
+                            eff_gate = 4.5
+                        elif cand_out > 0.40:
+                            if s.missed_frames > 0 and slot_out <= 0.35:
+                                eff_gate = min(pos_gate, 0.95)
+                            else:
+                                eff_gate = min(pos_gate, 1.15)
+                        else:
+                            eff_gate = pos_gate
                         if dist > eff_gate:
                             continue
 
@@ -712,11 +733,13 @@ class DoublesSlotTracker:
                             if abs(dx_slots) > 0.8 and (dx_slots * dx_cand_to_other) < 0:
                                 swap_penalty = 0.25
 
+                        off_court_pen = 0.85 * max(0.0, cand_out - 0.25)
                         cost[si, ci] = (
                             w_pos * (dist / pos_gate)
                             + w_app * d_app
                             - w_iou * iou
                             + swap_penalty
+                            + off_court_pen
                             - 0.10 * det_c.confidence
                         )
 
@@ -725,6 +748,73 @@ class DoublesSlotTracker:
                     if cost[r_i, c_i] >= 900.0:
                         continue
                     slot = init_slots[r_i]
+                    slot_match[slot.slot_label] = c_i
+                    matched_slots.add(slot.slot_label)
+                    matched_cands.add(c_i)
+
+                # Recover slots stuck/held off-court when an unmatched player is cleanly inside the court
+                unmatched_in_court = [
+                    ci
+                    for ci, c in enumerate(cands)
+                    if ci not in matched_cands
+                    and _court_outside_margin(c["xy"]) <= 0.25
+                    and c["det"].confidence >= 0.45
+                    and not c["bottom_occluded"]
+                ]
+                if unmatched_in_court:
+                    recoverable: list[tuple[int, _SlotState]] = []
+                    for s in init_slots:
+                        if s.slot_label not in matched_slots:
+                            if (
+                                _court_outside_margin(s.xy) > 0.45 and s.missed_frames >= 5
+                            ) or s.missed_frames >= 25:
+                                recoverable.append((0, s))
+                        else:
+                            cur_ci = slot_match[s.slot_label]
+                            if (
+                                _court_outside_margin(cands[cur_ci]["xy"]) > 0.50
+                                and s.off_court_frames >= 8
+                            ):
+                                recoverable.append((1, s))
+                    recoverable.sort(key=lambda item: (item[0], -item[1].off_court_frames, -item[1].missed_frames))
+                    remaining_in_court = list(unmatched_in_court)
+                    for kind, s in recoverable:
+                        if not remaining_in_court:
+                            break
+                        ref_hist = s.anchor_hist() or s.effective_hist()
+                        best_ci = min(
+                            remaining_in_court,
+                            key=lambda ci: (
+                                appearance_distance(
+                                    ref_hist,
+                                    cands[ci]["hist"],
+                                    team=team,  # type: ignore[arg-type]
+                                    weights=app_weights,
+                                ),
+                                float(np.linalg.norm(cands[ci]["xy"] - s.xy)),
+                            ),
+                        )
+                        if kind == 1 and s.anchor_count >= 12 and ref_hist is not None:
+                            cur_ci = slot_match[s.slot_label]
+                            d_in = appearance_distance(
+                                ref_hist, cands[best_ci]["hist"], team=team, weights=app_weights  # type: ignore[arg-type]
+                            )
+                            d_cur = appearance_distance(
+                                ref_hist, cands[cur_ci]["hist"], team=team, weights=app_weights  # type: ignore[arg-type]
+                            )
+                            if d_in > d_cur + 0.15:
+                                continue
+                        if s.slot_label in slot_match:
+                            old_ci = slot_match[s.slot_label]
+                            matched_cands.discard(old_ci)
+                        slot_match[s.slot_label] = best_ci
+                        matched_slots.add(s.slot_label)
+                        matched_cands.add(best_ci)
+                        remaining_in_court.remove(best_ci)
+                        s.vel = np.zeros(2, dtype=np.float64)
+
+                for slot_label, c_i in slot_match.items():
+                    slot = slot_by_label[slot_label]
                     cand = cands[c_i]
                     det = cand["det"]
                     bx1, by1, bx2, by2 = det.bbox_xyxy
@@ -808,8 +898,9 @@ class DoublesSlotTracker:
 
                     slot.last_seen_t = timestamp_s
                     slot.missed_frames = 0
-                    matched_slots.add(slot.slot_label)
-                    matched_cands.add(c_i)
+                    slot.off_court_frames = (
+                        slot.off_court_frames + 1 if _court_outside_margin(slot.xy) > 0.45 else 0
+                    )
                     out.append(
                         PlayerDetection(
                             track_id=slot.track_id,
@@ -830,23 +921,29 @@ class DoublesSlotTracker:
                         )
                     )
 
-            # Initialize any free uninitialized slots from remaining strong detections (left-to-right)
+            # Initialize any free uninitialized slots from remaining strong detections (on-court first, then left-to-right)
             uninit_slots = [s for s in slots if not s.initialized]
             if uninit_slots:
-                rem = [
-                    c
-                    for ci, c in enumerate(cands)
-                    if ci not in matched_cands
-                    and (
-                        c["det"].confidence >= 0.25
-                        or (
-                            is_in_doubles_bounds(float(c["xy"][0]), float(c["xy"][1]), margin_m=0.5)
-                            and c["det"].confidence >= 0.16
-                        )
+                rem = []
+                for ci, c in enumerate(cands):
+                    if ci in matched_cands:
+                        continue
+                    cand_out = _court_outside_margin(c["xy"])
+                    conf = c["det"].confidence
+                    if (
+                        cand_out <= 0.45
+                        and (conf >= 0.25 or (cand_out <= 0.35 and conf >= 0.16))
+                    ) or (0.45 < cand_out <= 0.85 and conf >= 0.45):
+                        rem.append(c)
+                rem.sort(
+                    key=lambda c: (
+                        0 if _court_outside_margin(c["xy"]) <= 0.45 else 1,
+                        _court_outside_margin(c["xy"]),
+                        -c["det"].confidence,
                     )
-                ]
-                rem.sort(key=lambda c: float(c["xy"][0]))
-                for slot, cand in zip(uninit_slots, rem):
+                )
+                chosen = sorted(rem[: len(uninit_slots)], key=lambda c: float(c["xy"][0]))
+                for slot, cand in zip(uninit_slots, chosen):
                     det = cand["det"]
                     xy_new = cand["xy"]
                     slot.initialized = True
@@ -877,6 +974,9 @@ class DoublesSlotTracker:
                         slot.last_unoverlapped_h = float(det.bbox_xyxy[3] - det.bbox_xyxy[1])
                     slot.last_seen_t = timestamp_s
                     slot.missed_frames = 0
+                    slot.off_court_frames = (
+                        1 if _court_outside_margin(xy_new) > 0.45 else 0
+                    )
                     slot.speed_mps = 0.0
                     teammate = next((o for o in slots if o is not slot), None)
                     updated = self._update_slot_appearance(
@@ -923,6 +1023,8 @@ class DoublesSlotTracker:
                 if not slot.initialized or slot.slot_label in matched_slots:
                     continue
                 slot.missed_frames += 1
+                if _court_outside_margin(slot.xy) > 0.45:
+                    slot.off_court_frames += 1
                 slot.vel = np.zeros(2, dtype=np.float64)
                 slot.speed_mps = 0.0
                 conf_decay = max(0.05, 0.35 * (0.98 ** min(slot.missed_frames, 120)))
@@ -1384,8 +1486,8 @@ def _kinematic_smooth_2d(
 def smooth_player_trajectories(
     frame_players: list[FramePlayers],
     calibration: CalibrationData | None = None,
-    runoff_x_m: float = 1.4,
-    runoff_y_m: float = 2.0,
+    runoff_x_m: float = 0.95,
+    runoff_y_m: float = 1.2,
     smooth_window: int = 9,
     hampel_window: int = 7,
     frame_depth_unreliable: list[set[str]] | None = None,
@@ -1499,8 +1601,8 @@ def refine_player_tracks(
     frame_hists: list[dict[str, np.ndarray]] | None = None,
     team_anchors: dict[str, np.ndarray] | None = None,
     max_gap_frames: int = 90,
-    runoff_x_m: float = 1.4,
-    runoff_y_m: float = 2.0,
+    runoff_x_m: float = 0.95,
+    runoff_y_m: float = 1.2,
     smooth_window: int = 9,
     hampel_window: int = 7,
     frame_depth_unreliable: list[set[str]] | None = None,

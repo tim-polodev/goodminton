@@ -8,13 +8,14 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from goodminton.analytics.playtime import filter_active_frames
 from goodminton.calibration.court_model import (
     COURT_LENGTH_M,
     COURT_LINES_3D,
     COURT_WIDTH_M,
     NET_Y_M,
 )
-from goodminton.core.types import MatchAnalysis
+from goodminton.core.types import FramePlayers, MatchAnalysis, PlaytimeSegment
 from goodminton.players.slot_tracker import _bbox_iou
 from goodminton.video.reader import probe_video, read_frame_at
 from goodminton.viz.renderer import _SLOT_COLORS
@@ -73,10 +74,48 @@ def _build_density_map(
     return np.power(norm, 0.65).astype(np.float32)
 
 
-def _compute_slot_stats(analysis: MatchAnalysis) -> dict[str, dict[str, float]]:
+def _fmt_duration(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, s = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}m{s:02d}s"
+    hrs, m = divmod(mins, 60)
+    return f"{hrs}h{m:02d}m{s:02d}s"
+
+
+def _select_heatmap_frames(
+    analysis: MatchAnalysis,
+    playtime_only: bool,
+) -> tuple[list[FramePlayers], bool]:
+    """Return active-playtime frames when enabled and segments exist, else all frames."""
+    if playtime_only and analysis.playtime_segments:
+        return filter_active_frames(analysis.frame_players, analysis.playtime_segments), True
+    return analysis.frame_players, False
+
+
+def _segment_index_for_ts(ts: float, starts: np.ndarray, ends: np.ndarray) -> int:
+    idx = int(np.searchsorted(starts, ts, side="right")) - 1
+    if idx >= 0 and ts <= ends[idx]:
+        return idx
+    return -1
+
+
+def _compute_slot_stats(
+    analysis: MatchAnalysis,
+    frame_players: list[FramePlayers] | None = None,
+    playtime_segments: list[PlaytimeSegment] | None = None,
+) -> dict[str, dict[str, float]]:
     """Compute per-slot court movement distance, speed stats, and frame count."""
-    samples: dict[str, list[tuple[int, float, float, float, float, bool]]] = defaultdict(list)
-    for fp in sorted(analysis.frame_players, key=lambda x: x.frame_idx):
+    frames = analysis.frame_players if frame_players is None else frame_players
+    has_segs = bool(playtime_segments)
+    starts = np.array([s.start_s for s in playtime_segments], dtype=np.float64) if playtime_segments else np.zeros(0)
+    ends = np.array([s.end_s for s in playtime_segments], dtype=np.float64) if playtime_segments else np.zeros(0)
+
+    samples: dict[str, list[tuple[int, float, float, float, float, bool, int]]] = defaultdict(list)
+    for fp in sorted(frames, key=lambda x: x.frame_idx):
+        seg_idx = _segment_index_for_ts(fp.timestamp_s, starts, ends) if has_segs else 0
         for p in fp.players:
             samples[p.slot_label].append(
                 (
@@ -86,6 +125,7 @@ def _compute_slot_stats(analysis: MatchAnalysis) -> dict[str, dict[str, float]]:
                     float(p.court_xy[1]),
                     float(p.speed_mps),
                     bool(p.is_occluded),
+                    seg_idx,
                 )
             )
 
@@ -93,7 +133,10 @@ def _compute_slot_stats(analysis: MatchAnalysis) -> dict[str, dict[str, float]]:
     for slot, rows in samples.items():
         dist = 0.0
         for i in range(1, len(rows)):
-            dist += float(np.hypot(rows[i][2] - rows[i - 1][2], rows[i][3] - rows[i - 1][3]))
+            dt = rows[i][1] - rows[i - 1][1]
+            same_seg = (not has_segs) or (rows[i][6] >= 0 and rows[i][6] == rows[i - 1][6])
+            if same_seg and 0.0 <= dt <= 1.0:
+                dist += float(np.hypot(rows[i][2] - rows[i - 1][2], rows[i][3] - rows[i - 1][3]))
         speeds = [r[4] for r in rows]
         stats[slot] = {
             "distance_m": dist,
@@ -459,6 +502,7 @@ def render_player_heatmap(
     split_players: bool = False,
     video_path: str | Path | None = None,
     player_images: dict[str, np.ndarray] | None = None,
+    playtime_only: bool = True,
 ) -> dict[str, Path]:
     """Render a 5-panel BWF court movement heatmap PNG (and optional per-player splits)."""
     out_path = Path(output_path)
@@ -473,10 +517,12 @@ def render_player_heatmap(
     card_header_h = 116 if thumbs else 52
     split_header_h = 152 if thumbs else 52
 
+    active_frames, used_playtime = _select_heatmap_frames(analysis, playtime_only)
+
     points_by_slot: dict[str, list[tuple[float, float, float]]] = {s: [] for s in _SLOT_ORDER}
     all_points: list[tuple[float, float, float]] = []
 
-    for fp in analysis.frame_players:
+    for fp in active_frames:
         for p in fp.players:
             w = 0.25 if p.is_occluded else 1.0
             pt = (float(p.court_xy[0]), float(p.court_xy[1]), w)
@@ -484,14 +530,48 @@ def render_player_heatmap(
             if p.slot_label in points_by_slot:
                 points_by_slot[p.slot_label].append(pt)
 
-    stats = _compute_slot_stats(analysis)
-    total_dist = sum(v["distance_m"] for v in stats.values())
-    total_frames = len(analysis.frame_players)
-    dur_s = (
-        max(0.0, analysis.frame_players[-1].timestamp_s - analysis.frame_players[0].timestamp_s)
-        if total_frames >= 2
-        else analysis.video.duration_s
+    stats = _compute_slot_stats(
+        analysis,
+        frame_players=active_frames,
+        playtime_segments=analysis.playtime_segments if used_playtime else None,
     )
+    total_dist = sum(v["distance_m"] for v in stats.values())
+    total_frames = len(active_frames)
+    if used_playtime:
+        play_s = (
+            analysis.total_playtime_s
+            if analysis.total_playtime_s > 0
+            else sum(s.duration_s for s in analysis.playtime_segments)
+        )
+        total_dur_s = (
+            analysis.video.duration_s
+            if analysis.video.duration_s > 0
+            else (
+                max(0.0, analysis.frame_players[-1].timestamp_s - analysis.frame_players[0].timestamp_s)
+                if len(analysis.frame_players) >= 2
+                else play_s
+            )
+        )
+        pct = (100.0 * play_s / total_dur_s) if total_dur_s > 0 else 0.0
+        play_str = _fmt_duration(play_s)
+        total_str = _fmt_duration(total_dur_s)
+        n_rallies = len(analysis.playtime_segments)
+        all_sub_bot = f"Active: {play_str} / {total_str} ({pct:.0f}%)"
+        meta_txt = (
+            f"Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
+            f"Playtime: {play_str} / {total_str} ({pct:.1f}%, {n_rallies} rallies)"
+        )
+    else:
+        dur_s = (
+            max(0.0, active_frames[-1].timestamp_s - active_frames[0].timestamp_s)
+            if total_frames >= 2
+            else analysis.video.duration_s
+        )
+        all_sub_bot = f"{total_frames} frames ({dur_s:.1f} s)"
+        meta_txt = (
+            f"Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
+            f"Clip: {dur_s:.1f} s ({total_frames} frames)"
+        )
 
     cards: list[np.ndarray] = []
     cards.append(
@@ -501,7 +581,7 @@ def render_player_heatmap(
             panel_h=540,
             title="All Players",
             subtitle_top=f"Team Dist: {total_dist:.1f} m",
-            subtitle_bot=f"{total_frames} frames ({dur_s:.1f} s)",
+            subtitle_bot=all_sub_bot,
             accent_bgr=(56, 189, 248),
             sigma_m=sigma_m,
             draw_centroid=False,
@@ -554,7 +634,6 @@ def render_player_heatmap(
         2,
         cv2.LINE_AA,
     )
-    meta_txt = f"Court: 6.10 x 13.40 m (Far top / Near bottom)   |   Clip: {dur_s:.1f} s ({total_frames} frames)"
     cv2.putText(
         dashboard,
         meta_txt,
@@ -586,7 +665,7 @@ def render_player_heatmap(
             panel_h=840,
             title="All Players",
             subtitle_top=f"Team Dist: {total_dist:.1f} m",
-            subtitle_bot=f"{total_frames} frames ({dur_s:.1f} s)",
+            subtitle_bot=all_sub_bot,
             accent_bgr=(56, 189, 248),
             sigma_m=sigma_m,
             draw_centroid=False,

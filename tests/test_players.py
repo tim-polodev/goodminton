@@ -599,4 +599,122 @@ def test_minimap_renders_custom_player_names() -> None:
     assert not np.array_equal(frame, before)
 
 
+def test_compute_roi_handles_behind_camera_near_points() -> None:
+    import cv2
+    from goodminton.core.types import CalibrationData
+
+    w, h = 1920, 1080
+    K = np.array([[1050.0, 0.0, w * 0.5], [0.0, 1050.0, h * 0.5], [0.0, 0.0, 1.0]])
+    dist = np.zeros(5)
+    # Close-mounted 16:9 camera at (3.05, -0.5, 2.5): y=-1.2 lies behind the camera plane
+    cam_pos = np.array([3.05, -0.5, 2.5])
+    target = np.array([3.05, 8.0, 0.2])
+    forward = target - cam_pos
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, np.array([0.0, 0.0, 1.0]))
+    right /= np.linalg.norm(right)
+    cam_down = np.cross(forward, right)
+    R = np.vstack([right, cam_down, forward])
+    rvec, _ = cv2.Rodrigues(R)
+    tvec = -R @ cam_pos
+    cal = CalibrationData(
+        image_width=w,
+        image_height=h,
+        camera_matrix=K.tolist(),
+        dist_coeffs=dist.tolist(),
+        rvec=rvec.reshape(3).tolist(),
+        tvec=tvec.reshape(3).tolist(),
+    )
+
+    det = YoloPosePlayerDetector(enable_pose=False)
+    court_roi, far_roi = det._get_rois(cal, w, h)
+    assert court_roi[0] == 0
+    assert court_roi[2] == w
+    assert court_roi[3] == h
+    assert far_roi[2] > far_roi[0]
+
+
+def test_off_court_bystander_does_not_hijack_occluded_slot() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker()
+
+    # Initialize Far-1 (2.4, 10.8) and Far-2 (3.8, 8.8) inside court with distinct uniforms
+    for fi in range(6):
+        frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
+        f1 = _make_person(cal, 0, 2.4, 10.8, conf=0.90)
+        f2 = _make_person(cal, 1, 3.8, 8.8, conf=0.90)
+        bystander = _make_person(cal, 2, 6.85, 9.5, conf=0.85)
+        _paint_person(frame, f1.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+        _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+        _paint_person(frame, bystander.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+        tracker.update([f1, f2, bystander], frame, cal, fi / 30.0)
+
+    # Occlude Far-1 for 3 frames while bystander (matching Far-1 colors) stands at x=6.85
+    for fi in range(6, 9):
+        frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
+        f2 = _make_person(cal, 1, 3.8, 8.8, conf=0.90)
+        bystander = _make_person(cal, 2, 6.85, 9.5, conf=0.85)
+        _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+        _paint_person(frame, bystander.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+        res = tracker.update([f2, bystander], frame, cal, fi / 30.0)
+        f1_out = next(p for p in res if p.slot_label == "Far-1")
+        assert f1_out.is_occluded is True
+        assert f1_out.court_xy[0] < 6.1
+
+    # Far-1 re-emerges inside court at (2.6, 10.6): slot re-locks onto real player
+    frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
+    f1_back = _make_person(cal, 0, 2.6, 10.6, conf=0.90)
+    f2 = _make_person(cal, 1, 3.8, 8.8, conf=0.90)
+    bystander = _make_person(cal, 2, 6.85, 9.5, conf=0.85)
+    _paint_person(frame, f1_back.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+    _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+    _paint_person(frame, bystander.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+    res = tracker.update([f1_back, f2, bystander], frame, cal, 9 / 30.0)
+    f1_out = next(p for p in res if p.slot_label == "Far-1")
+    assert f1_out.is_occluded is False
+    assert abs(f1_out.court_xy[0] - 2.6) < 0.30
+
+
+def test_slot_recovers_from_off_court_hold_onto_in_court_player() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker()
+
+    # Walk Far-1 from inside court out past left sideline (x=-0.80) while Far-2 stays at (2.2, 10.5)
+    for fi, x_pos in enumerate([0.4, -0.1, -0.5, -0.8]):
+        f1 = _make_person(cal, 0, x_pos, 9.5, conf=0.90)
+        f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
+        tracker.update([f1, f2], None, cal, fi / 30.0)
+
+    # Hold Far-1 off-court for 6 frames while real player is missing
+    for fi in range(4, 10):
+        f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
+        res = tracker.update([f2], None, cal, fi / 30.0)
+        f1_out = next(p for p in res if p.slot_label == "Far-1")
+        assert f1_out.is_occluded is True
+        assert f1_out.court_xy[0] < -0.5
+
+    # Real Far-1 returns cleanly inside the court > 5m away at (4.5, 10.5)
+    f1_in = _make_person(cal, 0, 4.5, 10.5, conf=0.92)
+    f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
+    res = tracker.update([f1_in, f2], None, cal, 10 / 30.0)
+    f1_out = next(p for p in res if p.slot_label == "Far-1")
+    assert f1_out.is_occluded is False
+    assert abs(f1_out.court_xy[0] - 4.5) < 0.35
+
+
+def test_slot_initialization_prefers_on_court_over_off_court_spectator() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker()
+
+    spec = _make_person(cal, 0, -0.70, 9.0, conf=0.95)
+    f1 = _make_person(cal, 1, 2.0, 10.0, conf=0.88)
+    f2 = _make_person(cal, 2, 4.5, 10.5, conf=0.88)
+    res = tracker.update([spec, f1, f2], None, cal, 0.0)
+    far_xs = sorted(p.court_xy[0] for p in res if p.team == "far")
+    assert len(far_xs) == 2
+    assert abs(far_xs[0] - 2.0) < 0.25
+    assert abs(far_xs[1] - 4.5) < 0.25
+
+
+
 

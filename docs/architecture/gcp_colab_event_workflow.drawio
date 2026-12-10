@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="drawio" version="26.0.0">
+  <diagram name="GCP-Colab-Event-Workflow" id="goodminton-gcp-colab-arch">
+    <mxGraphModel dx="1680" dy="860" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1630" pageHeight="820" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- Title Banner -->
+        <mxCell id="title" value="Goodminton Zero-Click Event Pipeline (Drive -&gt; GCP Project -&gt; google-colab-cli T4)" style="text;html=1;align=center;verticalAlign=middle;fontSize=16;fontStyle=1;fillColor=none;strokeColor=none;fontColor=#1a1a1a;" vertex="1" parent="1">
+          <mxGeometry x="40" y="10" width="1550" height="40" as="geometry" />
+        </mxCell>
+
+        <!-- Zone 1: Google Drive (Public In / Private Out) -->
+        <mxCell id="zone1" value="1. Google Drive (Public In / Private Out)" style="swimlane;startSize=30;container=1;pointerEvents=0;collapsible=0;recursiveResize=0;rounded=1;dashed=1;fillColor=#f5f5f5;strokeColor=#666666;fontColor=#333333;fontStyle=1;html=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="40" y="120" width="250" height="500" as="geometry" />
+        </mxCell>
+        <mxCell id="gdrive_out" value="&lt;b&gt;Output Folder (Private Drive)&lt;/b&gt;&#xa;Goodminton Outputs/YYYY-MM-DD/&#xa;{match}/ (MP4, Heatmaps, JSON)&#xa;Uploaded via User OAuth/ADC" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e4620;fontSize=11;" vertex="1" parent="zone1">
+          <mxGeometry x="20" y="40" width="210" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="user" value="User Uploads Raw Video&#xa;(.MP4 / .MOV in root or subfolders)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#666666;fontColor=#333333;fontSize=11;" vertex="1" parent="zone1">
+          <mxGeometry x="20" y="160" width="210" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="gdrive" value="&lt;b&gt;Source Folder (Read-Only)&lt;/b&gt;&#xa;&lt;SOURCE_FOLDER_ID&gt; (+ subfolders)&#xa;NO secrets, NO caches, NO writes!" style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1a3c6e;fontSize=11;" vertex="1" parent="zone1">
+          <mxGeometry x="20" y="240" width="210" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="drive_push" value="&lt;b&gt;Drive API Recursive Scan&lt;/b&gt;&#xa;changes.watch + 5m poll sweep&#xa;(Discovers raw videos inside&#xa;nested subfolders of &lt;SOURCE_FOLDER_ID&gt;)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#4d2c00;fontSize=11;" vertex="1" parent="zone1">
+          <mxGeometry x="20" y="380" width="210" height="100" as="geometry" />
+        </mxCell>
+
+        <!-- Zone 2: GCP Event Ingestion & Launcher -->
+        <mxCell id="zone2" value="2. GCP Ingestion &amp; Launcher (Serverless, ~$0 Free Tier)" style="swimlane;startSize=30;container=1;pointerEvents=0;collapsible=0;recursiveResize=0;rounded=1;fillColor=#f0f6ff;strokeColor=#6c8ebf;fontColor=#1a3c6e;fontStyle=1;html=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="370" y="120" width="560" height="500" as="geometry" />
+        </mxCell>
+        <mxCell id="scheduler" value="&lt;b&gt;Cloud Scheduler&lt;/b&gt;&#xa;Every 5m recursive folder scan&#xa;+ Daily /renew-watch channel" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontColor=#4d2c00;fontSize=11;" vertex="1" parent="zone2">
+          <mxGeometry x="20" y="50" width="200" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="watcher" value="&lt;b&gt;Cloud Run: drive-watcher&lt;/b&gt;&#xa;Walks ancestor == &lt;SOURCE_FOLDER_ID&gt;&#xa;Filters video/*, &gt;=10 MB, skips&#xa;goodminton_generated=true" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1a3c6e;fontSize=11;" vertex="1" parent="zone2">
+          <mxGeometry x="20" y="370" width="200" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="firestore" value="&lt;b&gt;Firestore&lt;/b&gt;&#xa;Saved pageToken &amp; folder cache&#xa;Job Dedup &amp; State Machine&#xa;(jobs/{fileId_md5})" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=14;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e4620;fontSize=11;" vertex="1" parent="zone2">
+          <mxGeometry x="330" y="50" width="210" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="workflows" value="&lt;b&gt;Cloud Run Job: colab-launcher&lt;/b&gt;&#xa;CPU-only (1 vCPU, 512 MiB)&#xa;Mounts Secret goodminton-colab-adc&#xa;Runs: colab --auth=adc run --gpu T4" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontColor=#1a3c6e;fontSize=11;" vertex="1" parent="zone2">
+          <mxGeometry x="330" y="200" width="210" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="pubsub" value="&lt;b&gt;Cloud Pub/Sub&lt;/b&gt;&#xa;Topic: goodminton-video-jobs&#xa;Push trigger + DLQ retry" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#4d3d00;fontSize=12;" vertex="1" parent="zone2">
+          <mxGeometry x="330" y="380" width="210" height="90" as="geometry" />
+        </mxCell>
+
+        <!-- Zone 3: Google Colab (Google AI Ultra) -->
+        <mxCell id="zone3" value="3. Google Colab — Compute Units (Zero-Click T4)" style="swimlane;startSize=30;container=1;pointerEvents=0;collapsible=0;recursiveResize=0;rounded=1;fillColor=#f7f2fa;strokeColor=#9673a6;fontColor=#4a2c5a;fontStyle=1;html=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="120" width="580" height="500" as="geometry" />
+        </mxCell>
+        <mxCell id="colab_job" value="Ephemeral Colab T4 VM (NVIDIA T4 15GB VRAM, Auto-Provisioned &amp; Auto-Stopped)" style="swimlane;startSize=30;container=1;pointerEvents=0;collapsible=0;recursiveResize=0;rounded=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#3b1f4a;fontStyle=1;html=1;fontSize=11;" vertex="1" parent="zone3">
+          <mxGeometry x="20" y="40" width="540" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="step1" value="&lt;b&gt;1. Download &amp; Private Cache&lt;/b&gt;&#xa;Read-only fetch from &lt;SOURCE_FOLDER_ID&gt;&#xa;to local SSD (/content/work)&#xa;Sync weights from private GCS" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontColor=#2d1b36;fontSize=11;" vertex="1" parent="colab_job">
+          <mxGeometry x="20" y="50" width="230" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="step2" value="&lt;b&gt;2. Auto-Calibrate Court&lt;/b&gt;&#xa;goodminton calibrate-auto&#xa;16:9 landscape &amp; 9:16 portrait&#xa;BWF court fit + RMS check" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontColor=#2d1b36;fontSize=11;" vertex="1" parent="colab_job">
+          <mxGeometry x="290" y="50" width="230" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="step3" value="&lt;b&gt;3. Analyze &amp; Render (T4)&lt;/b&gt;&#xa;YOLO11m + Pose + TrackNetV3&#xa;--batch-size 16 (15GB VRAM)&#xa;KDE heatmaps + libx264 MP4" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontColor=#2d1b36;fontSize=11;" vertex="1" parent="colab_job">
+          <mxGeometry x="290" y="180" width="230" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="step4" value="&lt;b&gt;4. Upload by Date &amp; Stop&lt;/b&gt;&#xa;Create Outputs/YYYY-MM-DD/{match}/&#xa;Upload via User OAuth/ADC&#xa;(tagged generated=true) &amp; stop VM" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e4620;fontSize=11;" vertex="1" parent="colab_job">
+          <mxGeometry x="20" y="180" width="230" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="gcs" value="&lt;b&gt;Private GCS Bucket (GCP Project)&lt;/b&gt;&#xa;gs://&lt;ASSETS_BUCKET&gt;/&#xa;Weights (.pt/.onnx) &amp; logs&#xa;(Never in public Drive!)" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=14;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e4620;fontSize=11;" vertex="1" parent="zone3">
+          <mxGeometry x="20" y="380" width="250" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="secrets" value="&lt;b&gt;GCP Secret Manager (GCP Project)&lt;/b&gt;&#xa;goodminton-colab-adc (Colab)&#xa;goodminton-drive-oauth (Drive OAuth)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontColor=#3b1f4a;fontSize=11;" vertex="1" parent="zone3">
+          <mxGeometry x="310" y="380" width="250" height="90" as="geometry" />
+        </mxCell>
+
+        <!-- Zone 4: Reliability Guardrails, Monitoring & Cost Summary -->
+        <mxCell id="zone4" value="Reliability Guardrails, Monitoring &amp; Cost Summary" style="swimlane;startSize=30;container=1;pointerEvents=0;collapsible=0;recursiveResize=0;rounded=1;fillColor=#fafafa;strokeColor=#999999;fontColor=#333333;fontStyle=1;html=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="40" y="660" width="1550" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="loop_guard" value="&lt;b&gt;Source-Folder Safety &amp; Loop Guard:&lt;/b&gt; (1) Source &lt;SOURCE_FOLDER_ID&gt; is READ-ONLY (zero secrets/writes).&#xa;(2) Outputs -&gt; private Goodminton Outputs/YYYY-MM-DD/{match}/ via User OAuth/ADC.&#xa;(3) Ancestor==&lt;SOURCE_FOLDER_ID&gt; + generated=&quot;true&quot; + video/* (&gt;=10 MB) + Firestore jobs/{id} lock." style="rounded=1;dashed=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontColor=#1e4620;align=left;spacingLeft=10;fontSize=11;" vertex="1" parent="zone4">
+          <mxGeometry x="20" y="40" width="560" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="dlq" value="&lt;b&gt;Pub/Sub DLQ &amp; Cloud Monitoring&lt;/b&gt;&#xa;Captures failed calibration / GPU quota errors&#xa;Emails &lt;ALERT_EMAIL&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontColor=#591b18;fontSize=11;" vertex="1" parent="zone4">
+          <mxGeometry x="640" y="40" width="300" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="cost_box" value="&lt;b&gt;Est. Cost (GCP + Colab):&lt;/b&gt; GCP = ~$0.00-0.05/mo (Cloud Run, Pub/Sub, Firestore free; GCS &lt;1GB).&#xa;Colab T4 (~1.32 CUs/hr): ~1.5-2.2 CUs/match (full) or ~0.9 CUs (fast); 1,000 CUs = ~450-1,100 matches.&#xa;Zero-Click: colab --auth=adc run --gpu T4 auto-boots &amp; stops T4 via Secret goodminton-colab-adc." style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontColor=#4d3d00;align=left;spacingLeft=10;fontSize=11;" vertex="1" parent="zone4">
+          <mxGeometry x="990" y="40" width="540" height="70" as="geometry" />
+        </mxCell>
+
+        <!-- Edges: Internal Colab Steps -->
+        <mxCell id="e_s1_s2" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#663399;strokeWidth=1.5;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="colab_job" source="step1" target="step2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_s2_s3" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#663399;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="colab_job" source="step2" target="step3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_s3_s4" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#663399;strokeWidth=1.5;exitX=0;exitY=0.5;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="colab_job" source="step3" target="step4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Edges: Primary End-to-End Flow -->
+        <mxCell id="e1" value="1. Upload .MP4" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#333333;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="user" target="gdrive">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e2" value="2. Change event" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d79b00;strokeWidth=1.5;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="gdrive" target="drive_push">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e3" value="3. HTTPS push" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d79b00;strokeWidth=1.5;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="drive_push" target="watcher">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e4" value="5m scan / daily renew" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;dashed=1;strokeColor=#d79b00;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="scheduler" target="watcher">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e5" value="Check &amp; lock&#xa;dedup" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;labelBackgroundColor=#f0f6ff;strokeColor=#6c8ebf;exitX=0.85;exitY=0;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="watcher" target="firestore">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="560" y="460" />
+              <mxPoint x="645" y="460" />
+              <mxPoint x="645" y="220" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e6" value="4. Publish job" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#6c8ebf;strokeWidth=1.5;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="watcher" target="pubsub">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e7" value="5. Trigger Job" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;strokeColor=#d6b656;strokeWidth=1.5;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="pubsub" target="workflows">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e8" value="Update status" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;dashed=1;strokeColor=#82b366;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.5;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="workflows" target="firestore">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e9" value="6. colab run&#xa;--gpu T4" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;labelBackgroundColor=#ffffff;strokeColor=#9673a6;strokeWidth=1.5;exitX=1;exitY=0.5;exitDx=0;exitDy=0;entryX=0;entryY=0.7;entryDx=0;entryDy=0;" edge="1" parent="1" source="workflows" target="colab_job">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e11" value="Private weights / logs" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;dashed=1;startArrow=classic;endArrow=classic;strokeColor=#82b366;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.25;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="gcs" target="colab_job">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e12" value="ADC + Drive OAuth (via launcher)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;dashed=1;strokeColor=#9673a6;exitX=0.5;exitY=0;exitDx=0;exitDy=0;entryX=0.75;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="secrets" target="colab_job">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e13" value="7. Upload to PRIVATE Goodminton Outputs/YYYY-MM-DD/{match}/ (User OAuth/ADC, generated=true)" style="edgeStyle=orthogonalEdgeStyle;flowAnimation=1;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;fontStyle=1;strokeColor=#82b366;fontColor=#1e4620;strokeWidth=2;labelBackgroundColor=#ffffff;exitX=0.08;exitY=0;exitDx=0;exitDy=0;entryX=1;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="colab_job" target="gdrive_out">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1073" y="85" />
+              <mxPoint x="330" y="85" />
+              <mxPoint x="330" y="205" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e14" value="On failure / retries exhausted" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=11;dashed=1;strokeColor=#b85450;fontColor=#591b18;labelBackgroundColor=#ffffff;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.37;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="pubsub" target="dlq">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

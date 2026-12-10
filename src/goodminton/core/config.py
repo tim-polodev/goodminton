@@ -42,8 +42,8 @@ class PipelineConfig(BaseModel):
     player_imgsz: int = 960
     player_far_imgsz: int = 960
     player_batch_size: int = 16
-    court_runoff_x_m: float = 1.4
-    court_runoff_y_m: float = 2.0
+    court_runoff_x_m: float = 0.95
+    court_runoff_y_m: float = 1.2
     max_players_per_side: int = 2
     player_max_occlusion_frames: int = 90
     player_smooth_window: int = 9
@@ -86,3 +86,10 @@ class PipelineConfig(BaseModel):
     rally_min_hits: int = 2
     rally_gap_end_s: float = 2.2
     score_refiner: Literal["none"] = "none"
+
+    # Active playtime segmentation (independent of experimental scoring)
+    enable_playtime: bool = True
+    playtime_bin_s: float = 0.2
+    playtime_min_segment_s: float = 1.5
+    playtime_min_idle_gap_s: float = 1.8
+    playtime_heatmap_only: bool = True

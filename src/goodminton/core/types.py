@@ -142,6 +142,21 @@ class RallySegment(BaseModel):
     shots: list[ShotMetrics] = Field(default_factory=list)
 
 
+class PlaytimeSegment(BaseModel):
+    """Detected active-play interval excluding idle breaks between rallies."""
+
+    segment_idx: int
+    start_s: float
+    end_s: float
+    duration_s: float
+    start_frame: int
+    end_frame: int
+    audio_hit_count: int = 0
+    peak_player_speed_mps: float = 0.0
+    shuttle_visible_ratio: float = 0.0
+    confidence: float = 0.0
+
+
 class PointEvent(BaseModel):
     """Point attribution and running doubles scoreboard after a rally."""
 
@@ -177,3 +192,8 @@ class MatchAnalysis(BaseModel):
     shuttle_track: list[ShuttlePoint] = Field(default_factory=list)
     frame_players: list[FramePlayers] = Field(default_factory=list)
     player_names: dict[str, str] = Field(default_factory=dict)
+    playtime_segments: list[PlaytimeSegment] = Field(default_factory=list)
+    total_playtime_s: float = 0.0
+    total_idle_s: float = 0.0
+    playtime_ratio: float = 0.0
+    playtime_method: str = ""

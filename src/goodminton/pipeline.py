@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from goodminton.analytics.playtime import detect_playtime
 from goodminton.analytics.rally_fsm import segment_rallies
 from goodminton.analytics.scoring import NoOpScoreRefiner, score_rallies
 from goodminton.calibration.auto_detect import auto_detect_court
@@ -109,26 +110,30 @@ def run_analysis(
             verbose,
         )
 
-    # 1. Audio hit onset detection (only needed when scoring/hits enabled)
+    # 1. Audio extraction & optional acoustic hit onset detection
+    pcm: np.ndarray | None = None
     audio_hits = []
-    if cfg.enable_scoring and meta.has_audio:
+    if meta.has_audio and (cfg.enable_scoring or cfg.enable_playtime):
         t0 = time.perf_counter()
-        _log("[Audio] Extracting 48 kHz PCM & detecting acoustic hit onsets...", verbose)
+        _log("[Audio] Extracting 48 kHz PCM audio...", verbose)
         pcm = extract_audio_pcm(
             vpath, sr=cfg.audio_sample_rate, start_s=start_s, duration_s=duration_s
         )
-        audio_hits = detect_audio_hits(
-            pcm,
-            sr=cfg.audio_sample_rate,
-            start_s=start_s,
-            low_hz=cfg.audio_bandpass_low_hz,
-            high_hz=cfg.audio_bandpass_high_hz,
-            min_gap_s=cfg.audio_min_hit_gap_s,
-            prominence_sigma=cfg.audio_peak_prominence,
-        )
-        _log(f"  found {len(audio_hits)} audio onsets in {_fmt_duration(time.perf_counter() - t0)}", verbose)
-    elif not cfg.enable_scoring:
-        _log("[Audio] Skipped (scoring disabled)", verbose)
+        if cfg.enable_scoring:
+            audio_hits = detect_audio_hits(
+                pcm,
+                sr=cfg.audio_sample_rate,
+                start_s=start_s,
+                low_hz=cfg.audio_bandpass_low_hz,
+                high_hz=cfg.audio_bandpass_high_hz,
+                min_gap_s=cfg.audio_min_hit_gap_s,
+                prominence_sigma=cfg.audio_peak_prominence,
+            )
+            _log(f"  found {len(audio_hits)} audio onsets in {_fmt_duration(time.perf_counter() - t0)}", verbose)
+        else:
+            _log(f"  extracted in {_fmt_duration(time.perf_counter() - t0)}", verbose)
+    elif not cfg.enable_scoring and not cfg.enable_playtime:
+        _log("[Audio] Skipped (scoring & playtime disabled)", verbose)
 
     # 2 & 3. Single-pass batched video decoding for players + shuttlecock tracking
     eff_device = resolve_torch_device(cfg.device)
@@ -332,6 +337,40 @@ def run_analysis(
         )
     _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
+    # 3b. Active playtime segmentation (independent of experimental scoring)
+    playtime_segments = []
+    total_playtime_s = 0.0
+    total_idle_s = 0.0
+    playtime_ratio = 0.0
+    playtime_method = ""
+    if cfg.enable_playtime:
+        pt_res = detect_playtime(
+            frame_players=frame_players,
+            shuttle_track=shuttle_track,
+            audio_pcm=pcm,
+            audio_sr=cfg.audio_sample_rate,
+            audio_hits=audio_hits if pcm is None else None,
+            start_s=start_s,
+            duration_s=duration_s,
+            bin_s=cfg.playtime_bin_s,
+            min_segment_s=cfg.playtime_min_segment_s,
+            min_idle_gap_s=cfg.playtime_min_idle_gap_s,
+        )
+        playtime_segments = pt_res.segments
+        total_playtime_s = pt_res.total_playtime_s
+        total_idle_s = pt_res.total_idle_s
+        playtime_ratio = pt_res.playtime_ratio
+        playtime_method = pt_res.method
+        if not audio_hits and pt_res.audio_hits:
+            audio_hits = pt_res.audio_hits
+        total_span = total_playtime_s + total_idle_s
+        _log(
+            f"  [Playtime] {len(playtime_segments)} active rallies | "
+            f"{_fmt_duration(total_playtime_s)} / {_fmt_duration(total_span)} "
+            f"({100.0 * playtime_ratio:.1f}%) [{playtime_method}]",
+            verbose,
+        )
+
     # 4. Hit detection, 3D speed, rally FSM & scoring (optional)
     if cfg.enable_scoring:
         hits = detect_hits(
@@ -395,6 +434,11 @@ def run_analysis(
         shuttle_track=shuttle_track,
         frame_players=frame_players,
         player_names=dict(cfg.player_names),
+        playtime_segments=playtime_segments,
+        total_playtime_s=total_playtime_s,
+        total_idle_s=total_idle_s,
+        playtime_ratio=playtime_ratio,
+        playtime_method=playtime_method,
     )
 
     _log(f"[6/6] Exporting analysis JSON/CSV to {out_dir}...", verbose)
@@ -406,6 +450,7 @@ def run_analysis(
             heatmap_path,
             player_names=cfg.player_names,
             video_path=vpath,
+            playtime_only=cfg.playtime_heatmap_only,
         )
         _log(f"  [Heatmap] Saved court movement heatmap -> {heatmap_path}", verbose)
     if render_video:
@@ -420,6 +465,7 @@ def run_analysis(
             player_names=cfg.player_names,
             court_overlay_alpha=cfg.court_overlay_alpha,
             show_minimap_shuttle=cfg.show_minimap_shuttle,
+            show_playtime_hud=cfg.enable_playtime,
             verbose=verbose,
         )
 
