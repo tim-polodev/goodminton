@@ -92,6 +92,18 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
     )
 
 
+def resolve_effective_fps(
+    source_fps: float,
+    sample_fps: float | None,
+    tolerance: float = 0.05,
+) -> tuple[float, bool]:
+    """Return `(effective_fps, use_sample_fps)`, capping only when source exceeds `sample_fps`."""
+    fps = float(source_fps) if source_fps > 0 else 30.0
+    if sample_fps is not None and sample_fps > 0 and sample_fps < (fps - tolerance):
+        return float(sample_fps), True
+    return fps, False
+
+
 class VideoReader:
     """Streams upright 8-bit BGR frames via ffmpeg (auto-rotates and converts 10-bit)."""
 
@@ -114,11 +126,7 @@ class VideoReader:
         w, h = self.metadata.width, self.metadata.height
         frame_bytes = w * h * 3
 
-        fps = self.metadata.fps if self.metadata.fps > 0 else 30.0
-        use_sample_fps = (
-            self.sample_fps is not None and self.sample_fps > 0 and self.sample_fps < fps
-        )
-        eff_fps = float(self.sample_fps) if use_sample_fps and self.sample_fps is not None else fps
+        eff_fps, use_sample_fps = resolve_effective_fps(self.metadata.fps, self.sample_fps)
 
         cmd = ["ffmpeg", "-v", "error"]
         if self.start_s > 0:

@@ -384,3 +384,69 @@ def test_run_colab_batch_stops_vm_when_drivemount_fails_with_rc0(
     assert "stop" in subcmds
 
 
+def test_colab_default_sample_fps_25_and_batch_script() -> None:
+    l4 = cr.get_vm_spec("L4")
+    v50 = cr.VideoProbeInfo(
+        name="v50.mp4",
+        stem="v50",
+        path="/content/drive/MyDrive/match/v50.mp4",
+        size_bytes=1_000_000_000,
+        width=1920,
+        height=1080,
+        fps=50.0,
+        duration_s=600.0,
+        nb_frames=30000,
+        skip=False,
+    )
+    v24 = cr.VideoProbeInfo(
+        name="v24.mp4",
+        stem="v24",
+        path="/content/drive/MyDrive/match/v24.mp4",
+        size_bytes=1_000_000_000,
+        width=1920,
+        height=1080,
+        fps=24.0,
+        duration_s=600.0,
+        nb_frames=14400,
+        skip=False,
+    )
+
+    rt_50_default = cr.estimate_video_runtime_s(v50, l4, render_video=False)
+    rt_50_native = cr.estimate_video_runtime_s(v50, l4, render_video=False, sample_fps=None)
+    assert rt_50_default < rt_50_native
+
+    rt_24_default = cr.estimate_video_runtime_s(v24, l4, render_video=False)
+    rt_24_native = cr.estimate_video_runtime_s(v24, l4, render_video=False, sample_fps=None)
+    assert rt_24_default == pytest.approx(rt_24_native)
+
+    script_25 = cr._build_batch_analyze_script(
+        folder_path="/content/drive/MyDrive/match",
+        video_names=["v50.mp4"],
+        device="cuda",
+        batch_size=32,
+        render_video=False,
+        enable_pose=True,
+        sample_fps=25.0,
+        court_alpha=0.18,
+        export_playtime=False,
+        has_local_cals_zip=False,
+    )
+    assert '"--sample-fps", str(CFG["sample_fps"])' in script_25
+    assert '"sample_fps": 25.0' in script_25
+
+    script_native = cr._build_batch_analyze_script(
+        folder_path="/content/drive/MyDrive/match",
+        video_names=["v50.mp4"],
+        device="cuda",
+        batch_size=32,
+        render_video=False,
+        enable_pose=True,
+        sample_fps=None,
+        court_alpha=0.18,
+        export_playtime=False,
+        has_local_cals_zip=False,
+    )
+    assert '"--sample-fps", "0"' in script_native
+    assert '"sample_fps": null' in script_native
+
+

@@ -14,9 +14,11 @@ import torch
 from typer.testing import CliRunner
 
 from goodminton import cli
+from goodminton.core.config import PipelineConfig
 from goodminton.core.types import MatchAnalysis
 from goodminton.players.detector import YoloPosePlayerDetector
 from goodminton.shuttle.tracker import _select_onnx_providers
+from goodminton.video.reader import resolve_effective_fps
 from goodminton.viz import renderer
 from tests.test_calibration import make_synthetic_rear_camera_cal
 from tests.test_heatmap import _make_sample_analysis
@@ -171,3 +173,49 @@ def test_render_cli_updates_names_and_generates_heatmap(tmp_path: Path, monkeypa
     assert recorded["kwargs"]["player_names"]["Far-1"] == "Vu"
     assert recorded["kwargs"]["player_names"]["Far-2"] == "Tien"
     assert recorded["kwargs"]["show_minimap_shuttle"] is False
+
+
+def test_default_sample_fps_25_and_resolve_effective_fps() -> None:
+    assert PipelineConfig().sample_fps == 25.0
+
+    # Higher source FPS is capped at 25.0
+    assert resolve_effective_fps(50.0, 25.0) == (25.0, True)
+    assert resolve_effective_fps(30.0, 25.0) == (25.0, True)
+    # Equal, near-equal (VFR jitter), or lower source FPS keeps native FPS
+    assert resolve_effective_fps(25.0, 25.0) == (25.0, False)
+    assert resolve_effective_fps(25.02, 25.0) == (25.02, False)
+    assert resolve_effective_fps(24.0, 25.0) == (24.0, False)
+    assert resolve_effective_fps(15.0, 25.0) == (15.0, False)
+    # Explicit disable (None or 0) or custom lower rate
+    assert resolve_effective_fps(50.0, None) == (50.0, False)
+    assert resolve_effective_fps(50.0, 0.0) == (50.0, False)
+    assert resolve_effective_fps(50.0, 10.0) == (10.0, True)
+
+
+def test_analyze_cli_sample_fps_default_and_overrides(tmp_path: Path, monkeypatch) -> None:
+    video_path = tmp_path / "game.mp4"
+    video_path.write_bytes(b"fake")
+    captured_cfgs: list[PipelineConfig] = []
+
+    def _fake_run_analysis(**kwargs):
+        captured_cfgs.append(kwargs["config"])
+        return _make_sample_analysis()
+
+    monkeypatch.setattr(cli, "run_analysis", _fake_run_analysis)
+    runner = CliRunner()
+
+    res_default = runner.invoke(cli.app, ["analyze", str(video_path), "-o", str(tmp_path / "out1")])
+    assert res_default.exit_code == 0, res_default.output
+    assert captured_cfgs[-1].sample_fps == 25.0
+
+    res_native = runner.invoke(
+        cli.app, ["analyze", str(video_path), "-o", str(tmp_path / "out2"), "--sample-fps", "0"]
+    )
+    assert res_native.exit_code == 0, res_native.output
+    assert captured_cfgs[-1].sample_fps is None
+
+    res_ten = runner.invoke(
+        cli.app, ["analyze", str(video_path), "-o", str(tmp_path / "out3"), "--sample-fps", "10"]
+    )
+    assert res_ten.exit_code == 0, res_ten.output
+    assert captured_cfgs[-1].sample_fps == 10.0

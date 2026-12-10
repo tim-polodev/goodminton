@@ -17,6 +17,8 @@ from typing import Callable
 
 import typer
 
+from goodminton.video.reader import resolve_effective_fps
+
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi"}
 
 
@@ -283,14 +285,15 @@ def estimate_video_runtime_s(
     video: VideoProbeInfo,
     spec: GpuSpec,
     render_video: bool = True,
-    sample_fps: float | None = None,
+    sample_fps: float | None = 25.0,
     enable_pose: bool = True,
 ) -> float:
     """Estimate analysis + render duration (seconds) for one video on `spec`."""
     fps = video.fps if video.fps > 0 else 30.0
     nb_frames = video.nb_frames if video.nb_frames > 0 else max(1, int(round(video.duration_s * fps)))
-    if sample_fps is not None and sample_fps > 0 and sample_fps < fps:
-        eff_frames = max(1.0, video.duration_s * sample_fps)
+    eff_fps, use_sample_fps = resolve_effective_fps(fps, sample_fps)
+    if use_sample_fps:
+        eff_frames = max(1.0, video.duration_s * eff_fps)
     else:
         eff_frames = float(nb_frames)
     pose_factor = 1.0 if enable_pose else 0.72
@@ -305,7 +308,7 @@ def estimate_batch_cost(
     spec: GpuSpec,
     live_cu_per_hr: float | None = None,
     render_video: bool = True,
-    sample_fps: float | None = None,
+    sample_fps: float | None = 25.0,
     enable_pose: bool = True,
     setup_overhead_s: float = 120.0,
 ) -> BatchCostEstimate:
@@ -817,8 +820,10 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
             "--pose" if CFG["enable_pose"] else "--no-pose",
             "--render-video" if CFG["render_video"] else "--no-render-video",
         ]
-        if CFG.get("sample_fps") is not None:
+        if CFG.get("sample_fps") is not None and CFG["sample_fps"] > 0:
             cmd.extend(["--sample-fps", str(CFG["sample_fps"])])
+        else:
+            cmd.extend(["--sample-fps", "0"])
         if CFG.get("export_playtime"):
             cmd.append("--export-playtime")
 
@@ -964,7 +969,7 @@ def run_colab_batch(
     batch_size: int | None = None,
     render_video: bool = True,
     enable_pose: bool = True,
-    sample_fps: float | None = None,
+    sample_fps: float | None = 25.0,
     court_alpha: float = 0.18,
     export_playtime: bool = False,
     calibrations_dir: Path | None = Path("outputs/calibrations"),

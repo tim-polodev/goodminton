@@ -202,6 +202,7 @@ Independent of experimental scoring (`--enable-scoring`), `detect_playtime` sepa
 
 | Subsystem | Parameter | Default | Role |
 | :--- | :--- | :--- | :--- |
+| Video Reader | `sample_fps` | `25.0` (`--sample-fps`) | Target analysis frame rate cap via `ffmpeg -vf fps=...` (keeps native fps automatically when source `<= 25 fps`; pass `--sample-fps 0` for native source fps, or `--sample-fps 10` for fast heatmaps/playtime; see [FPS_BENCHMARK.md](FPS_BENCHMARK.md)) |
 | Player Detector | `yolo_det_model` / `yolo_model` | `yolo11m.pt` / `yolo11s-pose.pt` | Two-scale boxes + optional COCO keypoints |
 | Player Detector | `enable_pose` | `True` (`--pose`) | Runs `yolo11s-pose` for occluded hip depth & wrists (`--no-pose` disables) |
 | Video Rendering | `show_minimap_shuttle` | `False` (`--no-minimap-shuttle`) | Hides experimental 3D shuttlecock dot on minimap unless `--minimap-shuttle` |

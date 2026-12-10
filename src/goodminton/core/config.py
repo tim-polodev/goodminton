@@ -54,7 +54,7 @@ class PipelineConfig(BaseModel):
     player_names: dict[str, str] = Field(default_factory=dict)
 
     # Video sampling
-    sample_fps: float | None = None
+    sample_fps: float | None = 25.0
 
     # Shuttle tracking (TrackNetV3 ONNX)
     shuttle_backend: Literal["tracknetv3", "motion", "none"] = "tracknetv3"

@@ -21,7 +21,7 @@ from goodminton.players.slot_tracker import refine_player_tracks
 from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.shuttle.tracker import MotionBlobShuttleTracker, TrackNetV3OnnxTracker
 from goodminton.video.audio import detect_audio_hits, extract_audio_pcm
-from goodminton.video.reader import VideoReader, extract_median_frame, probe_video
+from goodminton.video.reader import VideoReader, extract_median_frame, probe_video, resolve_effective_fps
 from goodminton.viz.export import export_match_analysis
 from goodminton.viz.heatmap import render_player_heatmap
 from goodminton.viz.renderer import render_annotated_video
@@ -65,8 +65,7 @@ def run_analysis(
 
     meta = probe_video(vpath)
     fps = meta.fps if meta.fps > 0 else 30.0
-    use_sample_fps = cfg.sample_fps is not None and cfg.sample_fps > 0 and cfg.sample_fps < fps
-    eff_fps = float(cfg.sample_fps) if use_sample_fps and cfg.sample_fps is not None else fps
+    eff_fps, use_sample_fps = resolve_effective_fps(fps, cfg.sample_fps)
     if duration_s is not None:
         total_frames = max(1, int(round(duration_s * eff_fps)))
     elif start_s > 0.0:

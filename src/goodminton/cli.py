@@ -92,10 +92,10 @@ def analyze(
     render_video: bool = typer.Option(False, "--render-video", help="Render annotated.mp4."),
     shuttle_backend: Literal["tracknetv3", "motion", "none"] = typer.Option("tracknetv3", "--shuttle-backend"),
     sample_fps: Optional[float] = typer.Option(
-        None,
+        25.0,
         "--sample-fps",
-        min=1.0,
-        help="Optional frame sampling rate (e.g. 5 or 10) for faster player heatmap generation.",
+        min=0.0,
+        help="Target analysis frame rate cap (default: 25 fps; keeps native fps if source is lower; pass 0 for native source fps).",
     ),
     preprocess: Literal["native_16x9", "two_band", "letterbox"] = typer.Option("native_16x9", "--preprocess"),
     encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
@@ -159,10 +159,11 @@ def analyze(
         for slot, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2))
         if val is not None and val.strip()
     }
+    eff_sample_fps = None if (sample_fps is not None and sample_fps <= 0) else sample_fps
     cfg = PipelineConfig(
         device=device,
         player_batch_size=batch_size,
-        sample_fps=sample_fps,
+        sample_fps=eff_sample_fps,
         shuttle_backend=shuttle_backend,
         tracknet_preprocess=preprocess,
         video_encoder=encoder,
@@ -572,10 +573,10 @@ def colab_batch_cmd(
         help="Enable YOLO pose keypoints during analysis.",
     ),
     sample_fps: Optional[float] = typer.Option(
-        None,
+        25.0,
         "--sample-fps",
-        min=1.0,
-        help="Optional frame sampling rate for faster tracking (e.g. 25).",
+        min=0.0,
+        help="Target analysis frame rate cap (default: 25 fps; keeps native fps if source is lower; pass 0 for native source fps).",
     ),
     court_alpha: float = typer.Option(
         0.18,
@@ -617,6 +618,7 @@ def colab_batch_cmd(
     ),
 ) -> None:
     """Provision a Colab GPU VM, mount Google Drive, estimate CU cost, and batch-analyze videos into analytics/."""
+    eff_sample_fps = None if (sample_fps is not None and sample_fps <= 0) else sample_fps
     run_colab_batch(
         drive_folder=drive_folder,
         gpu=gpu,
@@ -626,7 +628,7 @@ def colab_batch_cmd(
         batch_size=batch_size,
         render_video=render_video,
         enable_pose=pose,
-        sample_fps=sample_fps,
+        sample_fps=eff_sample_fps,
         court_alpha=court_alpha,
         export_playtime=export_playtime,
         calibrations_dir=calibrations_dir,
