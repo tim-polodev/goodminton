@@ -109,8 +109,9 @@ def test_build_repo_zip_excludes_heavy_artifacts(tmp_path: Path) -> None:
     (repo / "sample_videos").mkdir(parents=True)
     (repo / "outputs").mkdir(parents=True)
 
-    (repo / "pyproject.toml").write_text("[project]\nname='goodminton'\nreadme='PLAN.md'\n", encoding="utf-8")
-    (repo / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+    (repo / "pyproject.toml").write_text("[project]\nname='goodminton'\nreadme='README.md'\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Goodminton\n", encoding="utf-8")
+    (repo / "LICENSE").write_text("AGPL-3.0\n", encoding="utf-8")
     (repo / "src" / "goodminton" / "__init__.py").write_text("", encoding="utf-8")
     (repo / "src" / "goodminton" / "__pycache__" / "x.pyc").write_bytes(b"123")
     (repo / ".venv" / "lib" / "junk.py").write_text("x=1", encoding="utf-8")
@@ -121,7 +122,8 @@ def test_build_repo_zip_excludes_heavy_artifacts(tmp_path: Path) -> None:
     with zipfile.ZipFile(out_zip, "r") as zf:
         names = set(zf.namelist())
     assert "pyproject.toml" in names
-    assert "PLAN.md" in names
+    assert "README.md" in names
+    assert "LICENSE" in names
     assert "src/goodminton/__init__.py" in names
     assert not any("__pycache__" in n or ".venv" in n or "sample_videos" in n or n.endswith(".pt") for n in names)
 
@@ -130,7 +132,7 @@ def _make_fake_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "fake_repo"
     (repo / "src" / "goodminton").mkdir(parents=True)
     (repo / "pyproject.toml").write_text("[project]\nname='goodminton'\n", encoding="utf-8")
-    (repo / "PLAN.md").write_text("# Plan\n", encoding="utf-8")
+    (repo / "README.md").write_text("# Goodminton\n", encoding="utf-8")
     (repo / "src" / "goodminton" / "__init__.py").write_text("", encoding="utf-8")
     return repo
 

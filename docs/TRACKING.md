@@ -169,7 +169,7 @@ flowchart LR
   - `draw_court_overlay` pre-samples static court/net polylines once before encoding and blends `1 px` court and net lines onto the frame at `court_overlay_alpha = 0.18` (override with `--court-alpha 0.0..1.0`; `0.0` hides overlay lines cleanly).
   - Player outer bounding boxes (`1 px` solid or dashed when `is_occluded`) are drawn onto an overlay layer blended at `32%` opacity so the match stays clearly visible, while compact outlined labels (`fontScale=0.48`) are drawn cleanly on top.
 - **Custom Player Names & Named Minimap**:
-  - `player_names` maps internal slots to display names (defaults: `Near-1 -> Long`, `Near-2 -> Tung`, `Far-1 -> Vu`, `Far-2 -> Tien`; configurable via `--near1`, `--near2`, `--far1`, `--far2`) and is stored on `MatchAnalysis.player_names`.
+  - `player_names` maps internal slots to optional display names (defaults to `{}` so panels show `Near-1`, `Near-2`, `Far-1`, `Far-2`; configurable via `--near1`, `--near2`, `--far1`, `--far2`) and is stored on `MatchAnalysis.player_names`.
   - Use `goodminton render <video> <match_analysis.json>` (plus `--reclean-shuttle` to re-run ballistic shuttle cleaning & 3D minimap reconstruction) to re-render `annotated.mp4` and `heatmap.png` with updated labels or `--court-alpha` without re-running tracking.
   - `_draw_minimap` softly clamps player dots within `[x0 - 4, x0 + map_w + 4]` and `[y0 - 4, y0 + map_h + 4]`, places shadowed display names next to each dot using collision avoidance (`below / above / right / left`) clamped inside the minimap bounds, and optionally draws the reconstructed 3D shuttlecock (`show_minimap_shuttle`, disabled by default — opt in via `--minimap-shuttle`) as a bright yellow dot with a height halo ring (`4..11 px` proportional to `height_m`) and fading trail (resetting on `> 2`-frame gaps or `> 3.5 m` discontinuities). When `enable_scoring=False`, the top score HUD is omitted and the minimap sits at `top_y = 24`.
 - **Live Flushed Progress Logging (`src/goodminton/pipeline.py`, `src/goodminton/viz/renderer.py`)**:
@@ -208,8 +208,8 @@ Independent of experimental scoring (`--enable-scoring`), `detect_playtime` sepa
 | Video Rendering | `show_minimap_shuttle` | `False` (`--no-minimap-shuttle`) | Hides experimental 3D shuttlecock dot on minimap unless `--minimap-shuttle` |
 | Player Detector | `player_imgsz` / `player_far_imgsz` | `960` / `960` | Resolution for court & zoomed far crops |
 | Player Detector | `player_conf` / `player_batch_size` | `0.14` / `16` | Person recall threshold & batch size (`--batch-size`) |
-| Slot Tracker | `player_names` | `Long / Tung / Vu / Tien` | Display names for `Near-1/2`, `Far-1/2` |
-| Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `1.4` / `2.0` | On-court inclusion margin beyond lines (m) |
+| Slot Tracker | `player_names` | `{}` | Optional display names for `Near-1/2`, `Far-1/2` |
+| Slot Tracker | `court_runoff_x_m` / `court_runoff_y_m` | `0.95` / `1.2` | On-court inclusion margin beyond lines (m) |
 | Slot Tracker | `player_max_occlusion_frames` | `90` | Max gap (frames) for offline interpolation |
 | Slot Tracker | `player_max_speed_mps` | `6.0` | Human velocity ceiling in kinematic smoother |
 | Slot Tracker | `player_kinematic_sigma_px` / `player_kinematic_sigma_acc` | `3.5` / `6.5` | Pixel uncertainty (px) & accel prior (`m/s^2`) |

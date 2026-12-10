@@ -18,4 +18,11 @@ sample_videos/
 *.avi
 *.webm
 *.m4v
+*.zip
+.env
+.env.*
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 

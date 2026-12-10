@@ -357,7 +357,7 @@ def test_minimap_draws_shuttle_dot_and_trail() -> None:
         canvas,
         players,
         active_shot=None,
-        player_names={"Near-1": "Long"},
+        player_names={"Near-1": "Alice"},
         top_y=24,
         shuttle_trail=[(3.0, 6.5, 3.0), (3.1, 7.6, 2.6)],
     )
@@ -720,3 +720,50 @@ def test_corridor_weak_peak_rescue_over_white_background(
     for i in (3, 4, 5):
         assert cleaned[i].visible is True
         assert cleaned[i].corridor_rescued is True
+
+
+def test_ensure_tracknetv3_weights_checksum(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    import io
+    import urllib.request
+    from goodminton.shuttle import tracker as trk_mod
+
+    payload = b"tracknet-onnx-payload-" + (b"x" * 1_100_000)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    monkeypatch.setattr(trk_mod, "TRACKNETV3_ONNX_SHA256", expected_sha)
+
+    def _fake_urlopen(url: str, timeout: int = 120):
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    out = trk_mod.ensure_tracknetv3_weights(tmp_path)
+    assert out == tmp_path / "tracknet3_fp32.onnx"
+    assert out.exists()
+
+    # Cached valid file succeeds without re-downloading
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not download")),
+    )
+    assert trk_mod.ensure_tracknetv3_weights(tmp_path) == out
+
+    # Tampered cached file raises RuntimeError
+    out.write_bytes(b"corrupted" + (b"y" * 1_100_000))
+    import pytest
+
+    with pytest.raises(RuntimeError, match="SHA-256 verification"):
+        trk_mod.ensure_tracknetv3_weights(tmp_path)
+
+    # Hash mismatch during fresh download deletes .part and raises RuntimeError
+    out.unlink()
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda *_a, **_kw: io.BytesIO(b"bad-download-bytes"),
+    )
+    with pytest.raises(RuntimeError, match="SHA-256 verification"):
+        trk_mod.ensure_tracknetv3_weights(tmp_path)
+    assert not (tmp_path / "tracknet3_fp32.onnx.part").exists()
+    assert not out.exists()

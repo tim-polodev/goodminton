@@ -418,7 +418,7 @@ def build_repo_zip(repo_root: Path, dest_zip: Path) -> Path:
 
     with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(pyproject, arcname="pyproject.toml")
-        for extra_name in ("PLAN.md", "README.md"):
+        for extra_name in ("README.md", "LICENSE", "PLAN.md"):
             extra = repo_root / extra_name
             if extra.is_file():
                 zf.write(extra, arcname=extra_name)

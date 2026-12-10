@@ -163,7 +163,7 @@ goodminton analyze sample_videos/match.mp4 -c outputs/calibrations/match.json --
 
 # Force native source FPS (e.g., full 50 fps) with annotated video and custom player names
 goodminton analyze sample_videos/match.mp4 -c outputs/calibrations/match.json \
-  --sample-fps 0 --render-video --near1 Long --near2 Tung --far1 Vu --far2 Tien
+  --sample-fps 0 --render-video --near1 Alice --near2 Bob --far1 Carol --far2 Dave
 ```
 
 ---
@@ -198,7 +198,7 @@ goodminton render VIDEO ANALYSIS_JSON [OPTIONS]
 **Example:**
 ```bash
 goodminton render sample_videos/match.mp4 outputs/match_out/match_analysis.json \
-  --reclean-shuttle --recompute-playtime --near1 Long --near2 Tung
+  --reclean-shuttle --recompute-playtime --near1 Alice --near2 Bob
 ```
 
 ---
@@ -334,9 +334,55 @@ goodminton trim-idle sample_videos/match.mp4 outputs/match_out/match_analysis.js
 
 ---
 
+## Camera & Video Requirements
+
+- **Camera placement:** Stationary rear-court camera behind the near baseline (no pan/zoom during the match).
+- **Aspect ratios & rotation:** Supports both **16:9 landscape** and **9:16 vertical/portrait** videos; `ffmpeg`/`ffprobe` display-matrix rotation tags are handled automatically.
+- **Audio (optional):** Matches with 48 kHz audio benefit from acoustic racket-impact onset fusion for active playtime segmentation and hit timing; silent videos fall back cleanly to visual shuttle + player kinematics.
+
+---
+
+## GPU / CUDA & Colab Setup Notes
+
+- **macOS (Apple Silicon):** PyTorch MPS and ONNX Runtime CoreML/CPU work out of the box via `uv sync`.
+- **Linux / Windows NVIDIA CUDA:** Install CUDA-enabled PyTorch and replace CPU `onnxruntime` with `onnxruntime-gpu>=1.19.0` (`pip uninstall -y onnxruntime && pip install onnxruntime-gpu>=1.19.0`) so TrackNetV3 uses `CUDAExecutionProvider`.
+- **Colab batch CLI (`goodminton colab-batch`):** Requires `google-colab-cli` (`colab` binary on `PATH` or `~/.local/bin/colab`) authenticated via `--auth oauth2` or `adc`. For notebook-only Colab runs, see [docs/COLAB.md](docs/COLAB.md).
+
+---
+
+## Output Artifacts
+
+Running `goodminton analyze` writes the following to `--output-dir` (default `outputs/`):
+
+| Artifact | Description |
+| :--- | :--- |
+| `match_analysis.json` | Full structured match payload (calibration, per-frame players, shuttle track, active playtime segments, rallies/shots) |
+| `heatmap.png` | 5-panel calibrated BWF court movement KDE heatmap (`All Players` + 4 player slots) |
+| `playtime.csv` | Timestamped active-play vs. idle intervals (`start_s`, `end_s`, `duration_s`) |
+| `rallies.csv` / `shots.csv` | Experimental rally boundaries and shot speed metrics (populated when `--enable-scoring` is used) |
+| `annotated.mp4` | Optional rendered overlay video with 2D minimap, player boxes, and live playtime badge (`--render-video`) |
+| `<video_stem>_playtime.mp4` | Optional idle-trimmed highlight MP4 containing only active playtime (`--export-playtime`) |
+
+---
+
 ## Further Documentation
 
 - [docs/TRACKING.md](docs/TRACKING.md) — Architecture, 3D court geometry, 4-slot tracker, TrackNetV3, active playtime segmentation, and configuration defaults
 - [docs/FPS_BENCHMARK.md](docs/FPS_BENCHMARK.md) — Empirical 50 fps vs. 30/25/24/15/10 fps speedup and deviation benchmark
 - [docs/COLAB.md](docs/COLAB.md) — Manual Google Colab GPU notebook setup (`notebooks/colab_analyze.ipynb`)
-- [docs/plans/gcp-colab-event-workflow.md](docs/plans/gcp-colab-event-workflow.md) — Batch Colab workflow design notes
+- [docs/plans/gcp-colab-event-workflow.md](docs/plans/gcp-colab-event-workflow.md) — Reference event-driven GCP + Colab batch architecture
+
+---
+
+## Contributing & Security
+
+- Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
+- To report a security vulnerability privately, please follow [SECURITY.md](SECURITY.md).
+
+---
+
+## License & Acknowledgments
+
+- **License:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).
+- **YOLO11 (`ultralytics`):** Player and pose detection uses [Ultralytics YOLO11](https://github.com/ultralytics/ultralytics), licensed under **AGPL-3.0**.
+- **TrackNetV3:** Shuttlecock tracking uses the ONNX weights published at [`jinergenkai/badminton-analysis-web`](https://huggingface.co/jinergenkai/badminton-analysis-web), verified on download via SHA-256 checksum.

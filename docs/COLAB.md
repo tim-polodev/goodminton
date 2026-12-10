@@ -6,15 +6,11 @@ Google Colab GPUs (**L4**, **A100**, or **T4**) run Goodminton several times fas
 
 ---
 
-## Step 0: Push Latest Commits to GitHub (or Zip the Repo)
+## Step 0: Choose Repository Source (Public GitHub Clone or Drive Zip)
 
-Wait until you are ready to share your latest local commits, then push `main` from your Mac terminal:
+`colab_analyze.ipynb` clones `https://github.com/tim-polodev/goodminton.git` (`main`) directly by default.
 
-```bash
-git push origin main
-```
-
-**Alternative (no GitHub token needed):** Instead of pushing/cloning from a private repo, create a clean zip of your repo (excluding videos, outputs, weights, and `.venv`):
+**Alternative (for local uncommitted changes or offline branches):** Create a clean zip of your repo (excluding videos, outputs, weights, and `.venv`):
 
 ```bash
 git archive --format=zip --output=goodminton.zip HEAD
@@ -30,7 +26,7 @@ Create a folder in Google Drive at:
 
 ```text
 MyDrive/goodminton/
-├── game1.mp4           # Your input match video
+├── match.mp4           # Your input match video
 └── calibration.json    # Optional (reuse your local calibration to skip auto-calibration)
 ```
 
@@ -38,9 +34,9 @@ MyDrive/goodminton/
 
 ---
 
-## Step 2: Add a Read-Only `GITHUB_TOKEN` in Colab Secrets
+## Step 2: *(Optional)* Add a Read-Only `GITHUB_TOKEN` for Private Forks
 
-Because `tim-polodev/goodminton` is a private repository *(skip this step if using `USE_DRIVE_ZIP = True`)*:
+Because `tim-polodev/goodminton` is public, **no `GITHUB_TOKEN` is required** out of the box. Only configure this if you point `REPO_URL` in Cell 2 to a private fork:
 
 1. In GitHub, go to **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
 2. Restrict **Repository access** to **Only select repositories → `goodminton`**.
@@ -91,7 +87,7 @@ Click **Runtime → Run all** (or run Cells 1–7 in order). Confirm GPU acceler
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
-| `git clone` fails with authentication / 403 error | Missing or expired `GITHUB_TOKEN` Colab Secret | Verify `GITHUB_TOKEN` exists in Colab Secrets with **Notebook access** toggled ON and `Contents: Read-only` on `goodminton`, or switch to `USE_DRIVE_ZIP = True`. |
+| `git clone` fails with authentication / 403 error | Pointing `REPO_URL` to a private fork with missing/expired `GITHUB_TOKEN` | Verify `GITHUB_TOKEN` exists in Colab Secrets with **Notebook access** toggled ON and `Contents: Read-only`, or use the public repo / `USE_DRIVE_ZIP = True`. |
 | `[4/6]` logs `tracknet=CPUExecutionProvider` | CPU `onnxruntime` remained installed instead of `onnxruntime-gpu`, or cuDNN mismatch | Re-run Cell 3 (ensures `pip uninstall -y onnxruntime` then `pip install -q --upgrade onnxruntime-gpu>=1.19.0`) and confirm Cell 3 prints `CUDAExecutionProvider`. |
 | CUDA Out of Memory (OOM) on T4 GPU | `BATCH_SIZE = 32` is too large for 15 GB T4 VRAM | Change `BATCH_SIZE = 16` in Cell 2 and re-run from Cell 2/5. |
 | Auto-calibration fails on missing `calibration.json` | Difficult lighting or camera angle on median background | Upload your working `outputs/calibration.json` from your Mac to `MyDrive/goodminton/calibration.json`. |

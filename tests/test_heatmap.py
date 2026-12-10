@@ -86,10 +86,10 @@ def _make_sample_analysis(empty: bool = False) -> MatchAnalysis:
         final_score_far=0,
         frame_players=frame_players,
         player_names={
-            "Near-1": "Long",
-            "Near-2": "Tung",
-            "Far-1": "Tien",
-            "Far-2": "Vu",
+            "Near-1": "Alice",
+            "Near-2": "Bob",
+            "Far-1": "Carol",
+            "Far-2": "Dave",
         },
     )
 

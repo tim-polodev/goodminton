@@ -6,8 +6,30 @@ build-backend = "hatchling.build"
 name = "goodminton"
 version = "0.1.0"
 description = "AI badminton match analysis: player tracking, shuttle speed, rally count, and scoring."
-readme = "PLAN.md"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "tim-polodev" }]
 requires-python = ">=3.11,<3.14"
+keywords = [
+    "badminton",
+    "computer-vision",
+    "sports-analytics",
+    "yolo",
+    "tracknet",
+    "video-analysis",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "lap>=0.5.12",
@@ -29,11 +51,20 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/tim-polodev/goodminton"
+Repository = "https://github.com/tim-polodev/goodminton"
+Issues = "https://github.com/tim-polodev/goodminton/issues"
+
 [project.scripts]
 goodminton = "goodminton.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/goodminton"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

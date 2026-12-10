@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import urllib.request
 from pathlib import Path
@@ -16,20 +17,49 @@ from goodminton.video.reader import VideoReader
 TRACKNETV3_ONNX_URL = (
     "https://huggingface.co/jinergenkai/badminton-analysis-web/resolve/main/tracknet3_fp32.onnx"
 )
+TRACKNETV3_ONNX_SHA256 = "c0a4248e4626cb14c90375d8304d710caff0ef039590db9e3f515908fb19c513"
 TN_W = 512
 TN_H = 288
 TN_SEQ = 8
 
 
-def ensure_tracknetv3_weights(cache_dir: Path) -> Path:
-    """Download tracknet3_fp32.onnx to local cache if missing."""
+def _sha256_file(path: Path) -> str:
+    """Compute hex SHA-256 digest of a file using 1 MiB streaming chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_tracknetv3_weights(cache_dir: Path, verify_checksum: bool = True) -> Path:
+    """Download tracknet3_fp32.onnx to local cache if missing and verify SHA-256."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     target = cache_dir / "tracknet3_fp32.onnx"
     if target.exists() and target.stat().st_size > 1_000_000:
+        if verify_checksum:
+            actual = _sha256_file(target)
+            if actual != TRACKNETV3_ONNX_SHA256:
+                raise RuntimeError(
+                    f"Cached {target} failed SHA-256 verification "
+                    f"(expected {TRACKNETV3_ONNX_SHA256}, got {actual}). "
+                    f"Delete {target} and re-run to re-download."
+                )
         return target
     tmp = cache_dir / "tracknet3_fp32.onnx.part"
+    hasher = hashlib.sha256()
     with urllib.request.urlopen(TRACKNETV3_ONNX_URL, timeout=120) as resp, tmp.open("wb") as f:
-        shutil.copyfileobj(resp, f)
+        while chunk := resp.read(1024 * 1024):
+            hasher.update(chunk)
+            f.write(chunk)
+    if verify_checksum:
+        actual = hasher.hexdigest()
+        if actual != TRACKNETV3_ONNX_SHA256:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Downloaded tracknet3_fp32.onnx failed SHA-256 verification "
+                f"(expected {TRACKNETV3_ONNX_SHA256}, got {actual})."
+            )
     tmp.replace(target)
     return target
 

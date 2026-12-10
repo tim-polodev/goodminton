@@ -582,9 +582,9 @@ def test_minimap_renders_custom_player_names() -> None:
     from goodminton.core.types import PlayerDetection
     from goodminton.viz.renderer import _display_name, _draw_minimap
 
-    names = {"Near-1": "Long", "Near-2": "Tung", "Far-1": "Tien", "Far-2": "Vu"}
-    assert _display_name("Near-1", names) == "Long"
-    assert _display_name("Far-2", names) == "Vu"
+    names = {"Near-1": "Alice", "Near-2": "Bob", "Far-1": "Carol", "Far-2": "Dave"}
+    assert _display_name("Near-1", names) == "Alice"
+    assert _display_name("Far-2", names) == "Dave"
     assert _display_name("Near-1", None) == "Near-1"
 
     frame = np.zeros((1920, 1080, 3), dtype=np.uint8)

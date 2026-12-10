@@ -161,17 +161,17 @@ def test_render_cli_updates_names_and_generates_heatmap(tmp_path: Path, monkeypa
     runner = CliRunner()
     res = runner.invoke(
         cli.app,
-        ["render", str(video_path), str(json_path), "--far1", "Vu", "--far2", "Tien"],
+        ["render", str(video_path), str(json_path), "--far1", "Carol", "--far2", "Dave"],
     )
     assert res.exit_code == 0, res.output
 
     updated = MatchAnalysis.model_validate_json(json_path.read_text(encoding="utf-8"))
-    assert updated.player_names["Far-1"] == "Vu"
-    assert updated.player_names["Far-2"] == "Tien"
+    assert updated.player_names["Far-1"] == "Carol"
+    assert updated.player_names["Far-2"] == "Dave"
     assert (tmp_path / "heatmap.png").exists()
     assert (tmp_path / "annotated.mp4").exists()
-    assert recorded["kwargs"]["player_names"]["Far-1"] == "Vu"
-    assert recorded["kwargs"]["player_names"]["Far-2"] == "Tien"
+    assert recorded["kwargs"]["player_names"]["Far-1"] == "Carol"
+    assert recorded["kwargs"]["player_names"]["Far-2"] == "Dave"
     assert recorded["kwargs"]["show_minimap_shuttle"] is False
 
 
