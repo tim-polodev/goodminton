@@ -13,6 +13,7 @@ import uvicorn
 from goodminton.analytics.playtime import recompute_playtime_for_analysis
 from goodminton.calibration.auto_detect import auto_detect_court
 from goodminton.calibration.geometry import draw_court_overlay
+from goodminton.colab_runner import run_colab_batch
 from goodminton.core.config import PipelineConfig
 from goodminton.core.types import MatchAnalysis
 from goodminton.pipeline import run_analysis
@@ -524,6 +525,115 @@ def evaluate(
         f"Predicted rallies: {pred.rally_count} vs GT: {len(gt_rallies)} | "
         f"Timestamp matches (±1.5s): {matched}/{len(gt_rallies)} | "
         f"Winner matches: {winner_correct}/{len(gt_rallies)}"
+    )
+
+
+@app.command("colab-batch")
+def colab_batch_cmd(
+    drive_folder: Optional[str] = typer.Argument(
+        None,
+        help="Google Drive folder URL, folder ID, or path inside Drive (e.g. 'Badminton Matches 2026').",
+    ),
+    gpu: Optional[Literal["L4", "T4", "G4", "A100", "H100", "CPU"]] = typer.Option(
+        None,
+        "--gpu",
+        help="Colab VM accelerator shape (prompted after listing VMs if omitted).",
+    ),
+    high_mem: bool = typer.Option(
+        False,
+        "--high-mem",
+        help="Request high-RAM VM shape (supported on T4, A100, CPU; ignored on L4).",
+    ),
+    auth: Literal["adc", "oauth2"] = typer.Option(
+        "oauth2",
+        "--auth",
+        help="google-colab-cli auth strategy (oauth2 includes Drive/Colab scopes).",
+    ),
+    session: Optional[str] = typer.Option(
+        None,
+        "--session",
+        "-s",
+        help="Optional custom Colab CLI session name.",
+    ),
+    batch_size: Optional[int] = typer.Option(
+        None,
+        "--batch-size",
+        min=8,
+        help="Override YOLO inference batch size (defaults to 32 on L4/A100/G4/H100, 16 on T4).",
+    ),
+    render_video: bool = typer.Option(
+        True,
+        "--render-video/--no-render-video",
+        help="Render annotated MP4 videos alongside heatmaps.",
+    ),
+    pose: bool = typer.Option(
+        True,
+        "--pose/--no-pose",
+        help="Enable YOLO pose keypoints during analysis.",
+    ),
+    sample_fps: Optional[float] = typer.Option(
+        None,
+        "--sample-fps",
+        min=1.0,
+        help="Optional frame sampling rate for faster tracking (e.g. 25).",
+    ),
+    court_alpha: float = typer.Option(
+        0.18,
+        "--court-alpha",
+        min=0.0,
+        max=1.0,
+        help="Opacity of court and net overlay lines.",
+    ),
+    export_playtime: bool = typer.Option(
+        False,
+        "--export-playtime",
+        help="Also export idle-trimmed <stem>_playtime.mp4 for each set.",
+    ),
+    calibrations_dir: Optional[Path] = typer.Option(
+        Path("outputs/calibrations"),
+        "--calibrations-dir",
+        help="Local folder with matching <stem>.json calibrations to reuse on Colab.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Re-analyze videos that already have outputs in <drive_folder>/analytics/.",
+    ),
+    keep_vm: bool = typer.Option(
+        False,
+        "--keep-vm",
+        help="Keep the Colab VM running after finishing instead of stopping it automatically.",
+    ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Skip confirmation prompts (defaults to L4 if --gpu omitted).",
+    ),
+    list_vms: bool = typer.Option(
+        False,
+        "--list-vms",
+        help="Only list available Colab VM shapes and live CU balance, then exit.",
+    ),
+) -> None:
+    """Provision a Colab GPU VM, mount Google Drive, estimate CU cost, and batch-analyze videos into analytics/."""
+    run_colab_batch(
+        drive_folder=drive_folder,
+        gpu=gpu,
+        high_mem=high_mem,
+        auth=auth,
+        session=session,
+        batch_size=batch_size,
+        render_video=render_video,
+        enable_pose=pose,
+        sample_fps=sample_fps,
+        court_alpha=court_alpha,
+        export_playtime=export_playtime,
+        calibrations_dir=calibrations_dir,
+        overwrite=overwrite,
+        keep_vm=keep_vm,
+        assume_yes=yes,
+        list_vms_only=list_vms,
     )
 
 

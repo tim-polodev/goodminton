@@ -681,22 +681,30 @@ def test_slot_recovers_from_off_court_hold_onto_in_court_player() -> None:
 
     # Walk Far-1 from inside court out past left sideline (x=-0.80) while Far-2 stays at (2.2, 10.5)
     for fi, x_pos in enumerate([0.4, -0.1, -0.5, -0.8]):
+        frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
         f1 = _make_person(cal, 0, x_pos, 9.5, conf=0.90)
         f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
-        tracker.update([f1, f2], None, cal, fi / 30.0)
+        _paint_person(frame, f1.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+        _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+        tracker.update([f1, f2], frame, cal, fi / 30.0)
 
     # Hold Far-1 off-court for 6 frames while real player is missing
     for fi in range(4, 10):
+        frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
         f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
-        res = tracker.update([f2], None, cal, fi / 30.0)
+        _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+        res = tracker.update([f2], frame, cal, fi / 30.0)
         f1_out = next(p for p in res if p.slot_label == "Far-1")
         assert f1_out.is_occluded is True
         assert f1_out.court_xy[0] < -0.5
 
     # Real Far-1 returns cleanly inside the court > 5m away at (4.5, 10.5)
+    frame = np.full((1920, 1080, 3), (40, 130, 50), dtype=np.uint8)
     f1_in = _make_person(cal, 0, 4.5, 10.5, conf=0.92)
     f2 = _make_person(cal, 1, 2.2, 10.5, conf=0.90)
-    res = tracker.update([f1_in, f2], None, cal, 10 / 30.0)
+    _paint_person(frame, f1_in.bbox_xyxy, (30, 30, 210), (20, 20, 20))
+    _paint_person(frame, f2.bbox_xyxy, (235, 235, 235), (25, 25, 200))
+    res = tracker.update([f1_in, f2], frame, cal, 10 / 30.0)
     f1_out = next(p for p in res if p.slot_label == "Far-1")
     assert f1_out.is_occluded is False
     assert abs(f1_out.court_xy[0] - 4.5) < 0.35

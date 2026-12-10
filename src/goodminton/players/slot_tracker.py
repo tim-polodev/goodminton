@@ -781,7 +781,8 @@ class DoublesSlotTracker:
                     for kind, s in recoverable:
                         if not remaining_in_court:
                             break
-                        ref_hist = s.anchor_hist() or s.effective_hist()
+                        anchor_h = s.anchor_hist()
+                        ref_hist = anchor_h if anchor_h is not None else s.effective_hist()
                         best_ci = min(
                             remaining_in_court,
                             key=lambda ci: (
