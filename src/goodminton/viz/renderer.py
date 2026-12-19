@@ -7,6 +7,7 @@ import tempfile
 import time
 from collections import deque
 from pathlib import Path
+from typing import TypeVar
 
 import cv2
 import numpy as np
@@ -22,6 +23,8 @@ from goodminton.calibration.court_model import (
 from goodminton.calibration.geometry import _sample_line_polyline, draw_court_overlay
 from goodminton.core.types import MatchAnalysis, PlayerDetection, PlaytimeSegment, ShotMetrics, VideoMetadata
 from goodminton.video.reader import VideoReader, probe_video
+
+_T = TypeVar("_T")
 
 
 _SLOT_COLORS: dict[str, tuple[int, int, int]] = {
@@ -418,6 +421,46 @@ def _select_audio_bitrate(
     return "256k"
 
 
+def _adaptive_max_dt(
+    timestamps: np.ndarray,
+    min_dt: float = 0.08,
+    max_dt: float = 0.50,
+) -> float:
+    """Compute timestamp match tolerance adapted to sampled analysis cadence."""
+    if timestamps.size < 2:
+        return min_dt
+    diffs = np.diff(timestamps)
+    pos = diffs[diffs > 0]
+    if pos.size == 0:
+        return min_dt
+    median_dt = float(np.median(pos))
+    return float(np.clip(max(min_dt, 1.5 * median_dt), min_dt, max_dt))
+
+
+def _nearest_by_ts(
+    timestamps: np.ndarray,
+    items: list[_T],
+    ts: float,
+    max_diff_s: float = 0.08,
+) -> _T | None:
+    """Find the closest item in `items` within `max_diff_s` seconds of `ts`."""
+    n = timestamps.size
+    if n == 0:
+        return None
+    idx = int(np.searchsorted(timestamps, ts))
+    best_idx = -1
+    best_dt = max_diff_s + 1.0
+    for cand in (idx - 1, idx):
+        if 0 <= cand < n:
+            dt = abs(float(timestamps[cand]) - ts)
+            if dt < best_dt:
+                best_dt = dt
+                best_idx = cand
+    if best_idx >= 0 and best_dt <= max_diff_s:
+        return items[best_idx]
+    return None
+
+
 def render_annotated_video(
     video_path: str | Path,
     output_mp4: str | Path,
@@ -440,10 +483,24 @@ def render_annotated_video(
     meta = analysis.video
     w, h = meta.width, meta.height
     fps = meta.fps if meta.fps > 0 else 30.0
-    total_frames = max(1, len(analysis.frame_players))
+    clip_dur = duration_s if duration_s is not None else max(0.0, meta.duration_s - start_s)
+    if clip_dur > 0:
+        total_frames = max(1, int(round(clip_dur * fps)))
+    else:
+        total_frames = max(1, meta.nb_frames or len(analysis.frame_players))
 
-    players_by_frame = {fp.frame_idx: fp.players for fp in analysis.frame_players}
-    shuttle_by_frame = {sp.frame_idx: sp for sp in analysis.shuttle_track}
+    fp_sorted = sorted(analysis.frame_players, key=lambda fp: fp.timestamp_s)
+    fp_ts = np.array([fp.timestamp_s for fp in fp_sorted], dtype=np.float64)
+    fp_max_dt = _adaptive_max_dt(fp_ts)
+
+    sh_sorted = sorted(analysis.shuttle_track, key=lambda sp: sp.timestamp_s)
+    sh_ts = np.array([sp.timestamp_s for sp in sh_sorted], dtype=np.float64)
+    sh_max_dt = _adaptive_max_dt(sh_ts)
+    sh_diffs = np.diff(sh_ts) if sh_ts.size >= 2 else np.empty(0, dtype=np.float64)
+    sh_pos = sh_diffs[sh_diffs > 0]
+    sh_median_dt = float(np.median(sh_pos)) if sh_pos.size > 0 else (1.0 / fps)
+    shuttle_gap_s = max(0.12, 2.5 * sh_median_dt)
+
     points_by_rally = {p.rally_idx: p for p in analysis.points}
 
     all_shots: list[ShotMetrics] = []
@@ -484,10 +541,12 @@ def render_annotated_video(
     assert proc.stdin is not None
 
     trail: deque[tuple[int, int]] = deque(maxlen=12)
-    last_shuttle_fidx = -999
+    last_shuttle_ts = -1e9
+    last_shuttle_an_fidx = -999
     last_shuttle_px: tuple[int, int] | None = None
     minimap_shuttle_trail: deque[tuple[float, float, float | None]] = deque(maxlen=12)
-    last_mm_fidx = -999
+    last_mm_ts = -1e9
+    last_mm_an_fidx = -999
     last_mm_xy: tuple[float, float] | None = None
     render_t0 = time.perf_counter()
     last_log = render_t0
@@ -495,7 +554,7 @@ def render_annotated_video(
 
     try:
         with VideoReader(video_path, start_s=start_s, duration_s=duration_s, metadata=meta) as reader:
-            for f_idx, ts, frame in reader:
+            for _, ts, frame in reader:
                 canvas = draw_court_overlay(
                     frame,
                     analysis.calibration,
@@ -505,7 +564,8 @@ def render_annotated_video(
                     court_polys=court_polys,
                     net_polys=net_polys,
                 )
-                players = players_by_frame.get(f_idx, [])
+                fp = _nearest_by_ts(fp_ts, fp_sorted, ts, max_diff_s=fp_max_dt)
+                players = fp.players if fp is not None else []
 
                 if players:
                     box_layer = canvas.copy()
@@ -545,36 +605,40 @@ def render_annotated_video(
                         cv2.LINE_AA,
                     )
 
-                sp = shuttle_by_frame.get(f_idx)
+                sp = _nearest_by_ts(sh_ts, sh_sorted, ts, max_diff_s=sh_max_dt)
                 if sp is not None and sp.visible and sp.x is not None and sp.y is not None:
                     pt_px = (int(round(sp.x)), int(round(sp.y)))
-                    if (f_idx - last_shuttle_fidx) > 2 or (
+                    if (ts - last_shuttle_ts) > shuttle_gap_s or (
                         last_shuttle_px is not None
                         and np.hypot(pt_px[0] - last_shuttle_px[0], pt_px[1] - last_shuttle_px[1]) > 150.0
                     ):
                         trail.clear()
-                    trail.append(pt_px)
-                    last_shuttle_fidx = f_idx
+                    if not trail or sp.frame_idx != last_shuttle_an_fidx:
+                        trail.append(pt_px)
+                        last_shuttle_an_fidx = sp.frame_idx
+                    last_shuttle_ts = ts
                     last_shuttle_px = pt_px
                     for ti in range(1, len(trail)):
                         alpha = ti / len(trail)
                         cv2.line(canvas, trail[ti - 1], trail[ti], (0, int(255 * alpha), 255), 2, cv2.LINE_AA)
                     cv2.circle(canvas, pt_px, 7, (0, 255, 255), 2, cv2.LINE_AA)
-                elif (f_idx - last_shuttle_fidx) > 2:
+                elif (ts - last_shuttle_ts) > shuttle_gap_s:
                     trail.clear()
 
                 if show_minimap_shuttle:
                     if sp is not None and sp.visible and sp.court_xy is not None:
                         cx, cy = float(sp.court_xy[0]), float(sp.court_xy[1])
-                        if (f_idx - last_mm_fidx) > 2 or (
+                        if (ts - last_mm_ts) > shuttle_gap_s or (
                             last_mm_xy is not None
                             and float(np.hypot(cx - last_mm_xy[0], cy - last_mm_xy[1])) > 3.5
                         ):
                             minimap_shuttle_trail.clear()
-                        minimap_shuttle_trail.append((cx, cy, sp.height_m))
-                        last_mm_fidx = f_idx
+                        if not minimap_shuttle_trail or sp.frame_idx != last_mm_an_fidx:
+                            minimap_shuttle_trail.append((cx, cy, sp.height_m))
+                            last_mm_an_fidx = sp.frame_idx
+                        last_mm_ts = ts
                         last_mm_xy = (cx, cy)
-                    elif (f_idx - last_mm_fidx) > 2:
+                    elif (ts - last_mm_ts) > shuttle_gap_s:
                         minimap_shuttle_trail.clear()
 
                 active_shot: ShotMetrics | None = None

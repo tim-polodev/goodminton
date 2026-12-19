@@ -15,10 +15,16 @@ from typer.testing import CliRunner
 
 from goodminton import cli
 from goodminton.core.config import PipelineConfig
-from goodminton.core.types import MatchAnalysis
+from goodminton.core.types import (
+    FramePlayers,
+    MatchAnalysis,
+    PlayerDetection,
+    ShuttlePoint,
+    VideoMetadata,
+)
 from goodminton.players.detector import YoloPosePlayerDetector
 from goodminton.shuttle.tracker import _select_onnx_providers
-from goodminton.video.reader import resolve_effective_fps
+from goodminton.video.reader import probe_video, read_frame_at, resolve_effective_fps
 from goodminton.viz import renderer
 from tests.test_calibration import make_synthetic_rear_camera_cal
 from tests.test_heatmap import _make_sample_analysis
@@ -219,3 +225,112 @@ def test_analyze_cli_sample_fps_default_and_overrides(tmp_path: Path, monkeypatc
     )
     assert res_ten.exit_code == 0, res_ten.output
     assert captured_cfgs[-1].sample_fps == 10.0
+
+
+def test_render_annotated_video_aligns_overlays_by_timestamp_with_fps_mismatch(tmp_path: Path) -> None:
+    src_mp4 = tmp_path / "src_30fps.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#182430:s=1280x720:r=30:d=2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_mp4),
+        ],
+        check=True,
+    )
+    meta = probe_video(src_mp4)
+    cal = make_synthetic_rear_camera_cal()
+
+    # Sampled analysis at 10 fps (20 entries, frame_idx 0..19) across a 2.0s 30 fps source (60 native frames).
+    frame_players: list[FramePlayers] = []
+    shuttle_track: list[ShuttlePoint] = []
+    for i in range(20):
+        ts = round(i * 0.1, 4)
+        right_half = ts >= 1.0
+        bbox = (760.0, 380.0, 840.0, 560.0) if right_half else (180.0, 380.0, 260.0, 560.0)
+        cxy = (4.6, 3.0) if right_half else (1.5, 3.0)
+        frame_players.append(
+            FramePlayers(
+                frame_idx=i,
+                timestamp_s=ts,
+                players=[
+                    PlayerDetection(
+                        track_id=1,
+                        bbox_xyxy=bbox,
+                        confidence=0.9,
+                        court_xy=cxy,
+                        team="near",
+                        slot_label="Near-1",
+                        speed_mps=1.5,
+                    )
+                ],
+            )
+        )
+        shuttle_track.append(
+            ShuttlePoint(
+                frame_idx=i,
+                timestamp_s=ts,
+                x=float(200.0 + 400.0 * ts),
+                y=240.0,
+                confidence=0.9,
+                visible=True,
+            )
+        )
+
+    analysis = MatchAnalysis(
+        video=VideoMetadata.model_validate(meta.model_dump()),
+        calibration=cal,
+        rally_count=0,
+        final_score_near=0,
+        final_score_far=0,
+        frame_players=frame_players,
+        shuttle_track=shuttle_track,
+    )
+
+    full_mp4 = tmp_path / "full_annotated.mp4"
+    renderer.render_annotated_video(
+        src_mp4,
+        full_mp4,
+        analysis,
+        start_s=0.0,
+        duration_s=None,
+        video_encoder="libx264",
+        court_overlay_alpha=0.0,
+        show_playtime_hud=False,
+        verbose=False,
+    )
+    # t=1.8s is native frame 54 (> len(frame_players)=20); must still render right-side player + shuttle at x=920.
+    full_meta = probe_video(full_mp4)
+    frame_18 = read_frame_at(full_mp4, time_s=1.8, metadata=full_meta)
+    assert frame_18[360:565, 755:880].max() > 130
+    assert frame_18[230:250, 910:930].max() > 180
+    assert frame_18[360:565, 175:300].max() < 80
+
+    # Sub-clip starting at start_s=1.0s must align overlays to source t=1.0..2.0s (not t=0.0..1.0s).
+    sub_mp4 = tmp_path / "sub_annotated.mp4"
+    renderer.render_annotated_video(
+        src_mp4,
+        sub_mp4,
+        analysis,
+        start_s=1.0,
+        duration_s=1.0,
+        video_encoder="libx264",
+        court_overlay_alpha=0.0,
+        show_playtime_hud=False,
+        verbose=False,
+    )
+    sub_meta = probe_video(sub_mp4)
+    sub_frame = read_frame_at(sub_mp4, time_s=0.8, metadata=sub_meta)  # source t=1.8s
+    assert sub_frame[360:565, 755:880].max() > 130
+    assert sub_frame[230:250, 910:930].max() > 180
+    assert sub_frame[360:565, 175:300].max() < 80
+

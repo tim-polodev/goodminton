@@ -8,7 +8,6 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
 
 import cv2
 import numpy as np
@@ -19,6 +18,7 @@ from goodminton.calibration.geometry import _sample_line_polyline, draw_court_ov
 from goodminton.core.types import MatchAnalysis, PlaytimeSegment, ShotMetrics
 from goodminton.video.reader import VideoReader, probe_video
 from goodminton.viz.renderer import (
+    _adaptive_max_dt,
     _display_name,
     _draw_dashed_rect,
     _draw_minimap,
@@ -26,12 +26,11 @@ from goodminton.viz.renderer import (
     _draw_score_hud,
     _export_segments_and_concat,
     _fmt_duration,
+    _nearest_by_ts,
     _select_audio_bitrate,
     _select_video_encoder_args,
     _slot_color,
 )
-
-_T = TypeVar("_T")
 
 _BADGE_BG_BGR = (15, 22, 28)
 _BADGE_ACCENT_BGR = (70, 230, 120)
@@ -193,30 +192,6 @@ def render_game_badge_png(
     return g.x0, g.y0, bw, bh
 
 
-def _nearest_by_ts(
-    timestamps: np.ndarray,
-    items: list[_T],
-    ts: float,
-    max_diff_s: float = 0.08,
-) -> _T | None:
-    """Find the closest item in `items` within `max_diff_s` seconds of `ts`."""
-    n = timestamps.size
-    if n == 0:
-        return None
-    idx = int(np.searchsorted(timestamps, ts))
-    best_idx = -1
-    best_dt = max_diff_s + 1.0
-    for cand in (idx - 1, idx):
-        if 0 <= cand < n:
-            dt = abs(float(timestamps[cand]) - ts)
-            if dt < best_dt:
-                best_dt = dt
-                best_idx = cand
-    if best_idx >= 0 and best_dt <= max_diff_s:
-        return items[best_idx]
-    return None
-
-
 def _export_clean_highlight(
     vpath: Path,
     out_path: Path,
@@ -277,8 +252,14 @@ def _export_annotated_highlight(
     names = player_names if player_names is not None else analysis.player_names
     fp_sorted = sorted(analysis.frame_players, key=lambda fp: fp.timestamp_s)
     fp_ts = np.array([fp.timestamp_s for fp in fp_sorted], dtype=np.float64)
+    fp_max_dt = _adaptive_max_dt(fp_ts)
     sh_sorted = sorted(analysis.shuttle_track, key=lambda sp: sp.timestamp_s)
     sh_ts = np.array([sp.timestamp_s for sp in sh_sorted], dtype=np.float64)
+    sh_max_dt = _adaptive_max_dt(sh_ts)
+    sh_diffs = np.diff(sh_ts) if sh_ts.size >= 2 else np.empty(0, dtype=np.float64)
+    sh_pos = sh_diffs[sh_diffs > 0]
+    sh_median_dt = float(np.median(sh_pos)) if sh_pos.size > 0 else (1.0 / max(1.0, meta_fps))
+    shuttle_gap_s = max(0.12, 2.5 * sh_median_dt)
     points_by_rally = {p.rally_idx: p for p in analysis.points}
     all_shots: list[ShotMetrics] = [s for r in analysis.rallies for s in r.shots]
 
@@ -352,18 +333,20 @@ def _export_annotated_highlight(
         for a, b in intervals:
             trail: deque[tuple[int, int]] = deque(maxlen=12)
             last_shuttle_ts = -1e9
+            last_shuttle_an_fidx = -999
             last_shuttle_px: tuple[int, int] | None = None
             mm_trail: deque[tuple[float, float, float | None]] = deque(maxlen=12)
             last_mm_ts = -1e9
+            last_mm_an_fidx = -999
             last_mm_xy: tuple[float, float] | None = None
 
             with VideoReader(vpath, start_s=a, duration_s=(b - a), metadata=meta) as reader:
                 for _, ts, frame in reader:
                     canvas = frame
-                    fp = _nearest_by_ts(fp_ts, fp_sorted, ts) if (show_overlays or show_minimap) else None
+                    fp = _nearest_by_ts(fp_ts, fp_sorted, ts, max_diff_s=fp_max_dt) if (show_overlays or show_minimap) else None
                     players = fp.players if fp is not None else []
                     sp = (
-                        _nearest_by_ts(sh_ts, sh_sorted, ts)
+                        _nearest_by_ts(sh_ts, sh_sorted, ts, max_diff_s=sh_max_dt)
                         if (show_overlays or (show_minimap and show_minimap_shuttle))
                         else None
                     )
@@ -400,33 +383,37 @@ def _export_annotated_highlight(
 
                         if sp is not None and sp.visible and sp.x is not None and sp.y is not None:
                             pt_px = (int(round(sp.x)), int(round(sp.y)))
-                            if (ts - last_shuttle_ts) > 0.12 or (
+                            if (ts - last_shuttle_ts) > shuttle_gap_s or (
                                 last_shuttle_px is not None
                                 and np.hypot(pt_px[0] - last_shuttle_px[0], pt_px[1] - last_shuttle_px[1]) > 150.0
                             ):
                                 trail.clear()
-                            trail.append(pt_px)
+                            if not trail or sp.frame_idx != last_shuttle_an_fidx:
+                                trail.append(pt_px)
+                                last_shuttle_an_fidx = sp.frame_idx
                             last_shuttle_ts = ts
                             last_shuttle_px = pt_px
                             for ti in range(1, len(trail)):
                                 alpha = ti / len(trail)
                                 cv2.line(canvas, trail[ti - 1], trail[ti], (0, int(255 * alpha), 255), 2, cv2.LINE_AA)
                             cv2.circle(canvas, pt_px, 7, (0, 255, 255), 2, cv2.LINE_AA)
-                        elif (ts - last_shuttle_ts) > 0.12:
+                        elif (ts - last_shuttle_ts) > shuttle_gap_s:
                             trail.clear()
 
                     if show_minimap and show_minimap_shuttle:
                         if sp is not None and sp.visible and sp.court_xy is not None:
                             cx, cy = float(sp.court_xy[0]), float(sp.court_xy[1])
-                            if (ts - last_mm_ts) > 0.12 or (
+                            if (ts - last_mm_ts) > shuttle_gap_s or (
                                 last_mm_xy is not None
                                 and float(np.hypot(cx - last_mm_xy[0], cy - last_mm_xy[1])) > 3.5
                             ):
                                 mm_trail.clear()
-                            mm_trail.append((cx, cy, sp.height_m))
+                            if not mm_trail or sp.frame_idx != last_mm_an_fidx:
+                                mm_trail.append((cx, cy, sp.height_m))
+                                last_mm_an_fidx = sp.frame_idx
                             last_mm_ts = ts
                             last_mm_xy = (cx, cy)
-                        elif (ts - last_mm_ts) > 0.12:
+                        elif (ts - last_mm_ts) > shuttle_gap_s:
                             mm_trail.clear()
 
                     active_shot: ShotMetrics | None = None
