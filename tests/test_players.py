@@ -724,5 +724,63 @@ def test_slot_initialization_prefers_on_court_over_off_court_spectator() -> None
     assert abs(far_xs[1] - 4.5) < 0.25
 
 
+def test_detect_match_type_singles_with_bystanders_vs_doubles() -> None:
+    from goodminton.players.slot_tracker import detect_match_type
+
+    cal = make_synthetic_rear_camera_cal()
+    # 1. Clean 1v1 with off-court bystanders outside strict court bounds (x = -0.75 and x = 6.75)
+    singles_batches = [
+        [
+            _make_person(cal, 0, 2.8, 2.5, conf=0.90),
+            _make_person(cal, 1, 3.2, 10.5, conf=0.88),
+            _make_person(cal, 2, -0.75, 4.0, conf=0.92),
+            _make_person(cal, 3, 6.75, 9.0, conf=0.92),
+        ]
+        for _ in range(10)
+    ]
+    mt_1v1, diag_1v1 = detect_match_type(singles_batches, cal)
+    assert mt_1v1 == "singles"
+    assert diag_1v1["median_total"] == 2.0
+    assert diag_1v1["frac_ge3"] == 0.0
+
+    # 2. Doubles 2v2 with partial occlusion (3 players visible on some frames)
+    doubles_batches = []
+    for i in range(10):
+        dets = [
+            _make_person(cal, 0, 1.5, 2.5, conf=0.90),
+            _make_person(cal, 1, 4.5, 3.0, conf=0.90),
+            _make_person(cal, 2, 1.8, 10.5, conf=0.85),
+        ]
+        if i % 3 != 0:
+            dets.append(_make_person(cal, 3, 4.4, 10.8, conf=0.85))
+        doubles_batches.append(dets)
+    mt_2v2, diag_2v2 = detect_match_type(doubles_batches, cal)
+    assert mt_2v2 == "doubles"
+    assert diag_2v2["frac_ge3"] == 1.0
+
+    # 3. Empty frames fall back safely to doubles
+    mt_empty, diag_empty = detect_match_type([[], []], cal)
+    assert mt_empty == "doubles"
+    assert diag_empty["active_frames"] == 0.0
+
+
+def test_singles_tracker_max_per_side_1_ignores_runoff_bystander() -> None:
+    cal = make_synthetic_rear_camera_cal()
+    tracker = DoublesSlotTracker(max_per_side=1)
+
+    near_player = _make_person(cal, 0, 2.4, 2.5, conf=0.92)
+    far_player = _make_person(cal, 1, 3.8, 10.5, conf=0.90)
+    bystander_near = _make_person(cal, 2, -0.75, 3.0, conf=0.95)
+    bystander_far = _make_person(cal, 3, 6.80, 10.0, conf=0.95)
+
+    res = tracker.update([near_player, far_player, bystander_near, bystander_far], None, cal, 0.0)
+    labels = {p.slot_label for p in res}
+    assert labels == {"Near-1", "Far-1"}
+    near_p = next(p for p in res if p.slot_label == "Near-1")
+    far_p = next(p for p in res if p.slot_label == "Far-1")
+    assert abs(near_p.court_xy[0] - 2.4) < 0.25
+    assert abs(far_p.court_xy[0] - 3.8) < 0.25
+
+
 
 

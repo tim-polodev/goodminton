@@ -22,7 +22,7 @@ from goodminton.calibration.geometry import (
     pixel_to_height_at_xy,
     project_3d_to_pixel,
 )
-from goodminton.core.types import CalibrationData, FramePlayers, PlayerDetection, TeamSide
+from goodminton.core.types import CalibrationData, FramePlayers, MatchType, PlayerDetection, TeamSide
 
 
 @dataclass
@@ -1047,6 +1047,70 @@ class DoublesSlotTracker:
         self._frame_hists.append(frame_hist_rec)
         self._frame_depth_unreliable.append(frame_depth_unreliable_rec)
         return out
+
+
+def detect_match_type(
+    raw_batches: list[list[RawPersonDetection]],
+    calibration: CalibrationData,
+    min_conf: float = 0.30,
+    margin_x_m: float = 0.25,
+    margin_y_m: float = 0.35,
+) -> tuple[MatchType, dict[str, float]]:
+    """Infer whether a match is `singles` (1v1) or `doubles` (2v2) from sampled frames."""
+    totals: list[int] = []
+    nears: list[int] = []
+    fars: list[int] = []
+
+    for raw_dets in raw_batches:
+        n_near = 0
+        n_far = 0
+        for det in raw_dets:
+            if det.confidence < min_conf:
+                continue
+            xy, _ = DoublesSlotTracker._project_detection_court_xy(det, raw_dets, calibration)
+            if xy is None:
+                continue
+            cx, cy = xy
+            if not (
+                -margin_x_m <= cx <= COURT_WIDTH_M + margin_x_m
+                and -margin_y_m <= cy <= COURT_LENGTH_M + margin_y_m
+            ):
+                continue
+            if cy < NET_Y_M:
+                n_near += 1
+            else:
+                n_far += 1
+        total = n_near + n_far
+        if total > 0:
+            totals.append(total)
+            nears.append(n_near)
+            fars.append(n_far)
+
+    if not totals:
+        return "doubles", {
+            "active_frames": 0.0,
+            "median_total": 0.0,
+            "frac_ge3": 0.0,
+            "frac_near_ge2": 0.0,
+            "frac_far_ge2": 0.0,
+        }
+
+    tot_arr = np.asarray(totals, dtype=np.float64)
+    near_arr = np.asarray(nears, dtype=np.float64)
+    far_arr = np.asarray(fars, dtype=np.float64)
+    med_total = float(np.median(tot_arr))
+    frac_ge3 = float(np.mean(tot_arr >= 3.0))
+    frac_near_ge2 = float(np.mean(near_arr >= 2.0))
+    frac_far_ge2 = float(np.mean(far_arr >= 2.0))
+    is_doubles = med_total >= 3.0 or frac_ge3 >= 0.35 or (frac_near_ge2 >= 0.40 and frac_far_ge2 >= 0.40)
+    match_type: MatchType = "doubles" if is_doubles else "singles"
+    return match_type, {
+        "active_frames": float(len(totals)),
+        "median_total": round(med_total, 2),
+        "frac_ge3": round(frac_ge3, 3),
+        "frac_near_ge2": round(frac_near_ge2, 3),
+        "frac_far_ge2": round(frac_far_ge2, 3),
+    }
 
 
 def _verify_and_fix_team_swaps_impl(

@@ -108,3 +108,11 @@ def is_in_doubles_bounds(x: float, y: float, margin_m: float = 0.0) -> bool:
         -margin_m <= x <= COURT_WIDTH_M + margin_m
         and -margin_m <= y <= COURT_LENGTH_M + margin_m
     )
+
+
+def is_in_singles_bounds(x: float, y: float, margin_m: float = 0.0) -> bool:
+    """Check whether (x, y) lies inside BWF singles boundaries (+ optional margin)."""
+    return (
+        (SINGLES_INSET_M - margin_m) <= x <= (COURT_WIDTH_M - SINGLES_INSET_M + margin_m)
+        and -margin_m <= y <= COURT_LENGTH_M + margin_m
+    )

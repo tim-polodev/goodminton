@@ -45,3 +45,36 @@ def test_rally_fsm_and_next_server_crosscheck() -> None:
     assert not points[0].needs_review
     assert points[1].winner_side == "far"
     assert points[1].near_score == 1 and points[1].far_score == 1
+
+
+def test_score_rallies_uses_singles_sideline_bounds() -> None:
+    from goodminton.core.types import RallySegment, ShotMetrics
+
+    rally = RallySegment(
+        rally_idx=0,
+        start_frame=0,
+        end_frame=60,
+        start_s=0.0,
+        end_s=2.0,
+        duration_s=2.0,
+        shot_count=1,
+        serving_side="near",
+        shots=[
+            ShotMetrics(
+                shot_idx=0,
+                rally_idx=0,
+                start_frame=0,
+                end_frame=60,
+                start_s=0.0,
+                end_s=2.0,
+                hitter_side="near",
+                landing_xy=(0.20, 10.0),  # Inside doubles (0..6.10), outside singles (0.46..5.64)
+            )
+        ],
+    )
+    pts_doubles = score_rallies([rally], match_type="doubles")
+    pts_singles = score_rallies([rally], match_type="singles")
+    assert pts_doubles[0].outcome == "in_bounds"
+    assert pts_doubles[0].winner_side == "near"
+    assert pts_singles[0].outcome == "out_of_bounds"
+    assert pts_singles[0].winner_side == "far"

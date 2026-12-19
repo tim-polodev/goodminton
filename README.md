@@ -155,6 +155,7 @@ goodminton analyze VIDEO_OR_DIR [VIDEOS...] [OPTIONS]
 | `--playtime` / `--no-playtime` | `BOOL` | `--playtime` | Segment active playtime vs. idle breaks (`playtime.csv`) |
 | `--playtime-heatmap` / `--full-heatmap` | `BOOL` | `--playtime-heatmap` | Filter `heatmap.png` and distance/speed stats to active playtime only |
 | `--export-playtime` | `BOOL` | `False` | Export an idle-trimmed `<video_stem>_playtime.mp4` |
+| `--match-type` | `auto\|singles\|doubles` | `auto` | Auto-detect `1v1` (`singles`) vs `2v2` (`doubles`), or force one |
 | `--highlights` / `--no-highlights` | `BOOL` | `None` *(auto on multi-video)* | Generate non-idle highlight videos in `highlights/` |
 | `--highlights-dir` | `PATH` | `<output_dir>/highlights` | Custom output directory for highlight videos |
 | `--game-label` | `STR` | `None` | Optional game label badge for single-video highlight export (multi-video auto-labels `Game 1`, `Game 2`, ...) |
@@ -344,6 +345,7 @@ goodminton colab-batch [DRIVE_FOLDER] [OPTIONS]
 | `--sample-fps` | `FLOAT` (`>=0.0`) | `25.0` | Target analysis frame rate cap (`0` for native source fps; keeps native if source is `<= 25`) |
 | `--court-alpha` | `FLOAT` (`0.0..1.0`) | `0.18` | Opacity of court and net overlay lines |
 | `--export-playtime` | `BOOL` | `False` | Also export idle-trimmed `<stem>_playtime.mp4` for each video |
+| `--match-type` | `auto\|singles\|doubles` | `auto` | Auto-detect `1v1` (`singles`) vs `2v2` (`doubles`), or force one |
 | `--highlights` / `--no-highlights` | `BOOL` | `None` *(auto on multi-video)* | Generate non-idle game highlight MP4s in `<drive_folder>/highlights/` (`game_1_<stem>_highlight.mp4`, ...) |
 | `--highlights-only` | `BOOL` | `False` | Only generate highlight videos from existing `analytics/<stem>_match_analysis.json` without running tracking |
 | `--highlight-score` / `--no-highlight-score` | `BOOL` | `--no-highlight-score` | Show score HUD on highlight videos |

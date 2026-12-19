@@ -164,6 +164,11 @@ class YoloPosePlayerDetector:
         self.slot_tracker.reset()
         self._cached_rois = None
 
+    def set_max_per_side(self, max_per_side: int) -> None:
+        """Configure max tracked players per court side (1 for singles, 2 for doubles) and reset."""
+        self.slot_tracker.max_per_side = max(1, int(max_per_side))
+        self.slot_tracker.reset()
+
     def get_frame_appearance_history(self) -> list[dict[str, np.ndarray]]:
         return self.slot_tracker.get_frame_appearance_history()
 
@@ -307,14 +312,13 @@ class YoloPosePlayerDetector:
                 merged.append(cd)
         return merged
 
-    def detect_batch(
+    def detect_raw_batch(
         self,
         frames_bgr: list[np.ndarray],
-        frame_indices: list[int],
-        timestamps_s: list[float],
         calibration: CalibrationData,
-    ) -> list[list[PlayerDetection]]:
-        """Run batched two-scale detection + pose attachment and sequentially update 4-slot tracker."""
+        include_pose: bool = False,
+    ) -> list[list[RawPersonDetection]]:
+        """Run batched two-scale person detection (+ optional pose) and return merged raw detections."""
         if not frames_bgr:
             return []
         det_model, pose_model = self._ensure_models()
@@ -351,7 +355,7 @@ class YoloPosePlayerDetector:
             **pred_extra,
         )
         res_pose_list = None
-        if self.enable_pose and pose_model is not None:
+        if include_pose and self.enable_pose and pose_model is not None:
             res_pose_list = pose_model.predict(
                 court_crops,
                 batch=bsz,
@@ -364,7 +368,7 @@ class YoloPosePlayerDetector:
                 **pred_extra,
             )
 
-        out: list[list[PlayerDetection]] = []
+        out_raw: list[list[RawPersonDetection]] = []
         for i in range(bsz):
             court_dets = self._suppress_same_person_duplicates(
                 self._extract_det_list(res_court_list[i], cx0, cy0, id_offset=0)
@@ -384,12 +388,26 @@ class YoloPosePlayerDetector:
             merged = self._suppress_same_person_duplicates(
                 self._merge_court_and_far(court_dets, far_dets, calibration)
             )
-            out.append(
-                self.slot_tracker.update(
-                    merged, frames_bgr[i], calibration, timestamps_s[i]
-                )
-            )
-        return out
+            out_raw.append(merged)
+        return out_raw
+
+    def detect_batch(
+        self,
+        frames_bgr: list[np.ndarray],
+        frame_indices: list[int],
+        timestamps_s: list[float],
+        calibration: CalibrationData,
+    ) -> list[list[PlayerDetection]]:
+        """Run batched two-scale detection + pose attachment and sequentially update slot tracker."""
+        if not frames_bgr:
+            return []
+        merged_batch = self.detect_raw_batch(
+            frames_bgr, calibration, include_pose=self.enable_pose
+        )
+        return [
+            self.slot_tracker.update(merged, frames_bgr[i], calibration, timestamps_s[i])
+            for i, merged in enumerate(merged_batch)
+        ]
 
     def detect_frame(
         self,

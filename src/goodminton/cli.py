@@ -193,6 +193,11 @@ def analyze(
         "--export-playtime",
         help="Also export a trimmed MP4 (<stem>_playtime.mp4) with idle time removed.",
     ),
+    match_type: Literal["auto", "singles", "doubles"] = typer.Option(
+        "auto",
+        "--match-type",
+        help="Match format: auto-detect 1v1 vs 2v2, or force singles/doubles.",
+    ),
     highlights: Optional[bool] = typer.Option(
         None,
         "--highlights/--no-highlights",
@@ -257,6 +262,7 @@ def analyze(
         enable_scoring=eff_scoring,
         enable_playtime=playtime,
         playtime_heatmap_only=playtime_heatmap,
+        match_type=match_type,
         player_names=player_names,
     )
 
@@ -917,6 +923,11 @@ def colab_batch_cmd(
         "--export-playtime",
         help="Also export idle-trimmed <stem>_playtime.mp4 for each set.",
     ),
+    match_type: Literal["auto", "singles", "doubles"] = typer.Option(
+        "auto",
+        "--match-type",
+        help="Match format: auto-detect 1v1 vs 2v2, or force singles/doubles.",
+    ),
     highlights: Optional[bool] = typer.Option(
         None,
         "--highlights/--no-highlights",
@@ -995,6 +1006,7 @@ def colab_batch_cmd(
         sample_fps=eff_sample_fps,
         court_alpha=court_alpha,
         export_playtime=export_playtime,
+        match_type=match_type,
         highlights=highlights,
         highlights_only=highlights_only,
         highlight_score=highlight_score,

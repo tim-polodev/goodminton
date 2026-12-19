@@ -230,6 +230,35 @@ def read_frame_at(
     return np.frombuffer(proc.stdout[:frame_bytes], dtype=np.uint8).reshape((h, w, 3)).copy()
 
 
+def sample_video_frames(
+    video_path: str | Path,
+    num_samples: int = 21,
+    start_s: float = 0.0,
+    duration_s: float | None = None,
+    metadata: VideoMetadata | None = None,
+) -> list[np.ndarray]:
+    """Decode evenly spaced upright BGR frames across `[start_s, start_s + span]`."""
+    meta = metadata or probe_video(video_path)
+    total_dur = max(0.1, meta.duration_s - start_s)
+    span = min(duration_s, total_dur) if duration_s is not None else total_dur
+    # Avoid very first/last half-second where codecs may drop frames
+    t0 = start_s + min(0.25, span * 0.05)
+    t1 = start_s + max(0.3, span - min(0.25, span * 0.05))
+    if t1 <= t0:
+        return [read_frame_at(video_path, start_s, meta)]
+
+    times = np.linspace(t0, t1, max(3, num_samples))
+    frames: list[np.ndarray] = []
+    for t in times:
+        try:
+            frames.append(read_frame_at(video_path, float(t), meta))
+        except RuntimeError:
+            continue
+    if not frames:
+        raise RuntimeError(f"Could not decode any sample frames from {video_path}")
+    return frames
+
+
 def extract_median_frame(
     video_path: str | Path,
     num_samples: int = 21,
@@ -238,24 +267,13 @@ def extract_median_frame(
     metadata: VideoMetadata | None = None,
 ) -> np.ndarray:
     """Compute a temporal median background frame to remove moving players."""
-    meta = metadata or probe_video(video_path)
-    total_dur = max(0.1, meta.duration_s - start_s)
-    span = min(duration_s, total_dur) if duration_s is not None else total_dur
-    # Avoid very first/last half-second where codecs may drop frames
-    t0 = start_s + min(0.25, span * 0.05)
-    t1 = start_s + max(0.3, span - min(0.25, span * 0.05))
-    if t1 <= t0:
-        return read_frame_at(video_path, start_s, meta)
-
-    times = np.linspace(t0, t1, max(3, num_samples))
-    frames = []
-    for t in times:
-        try:
-            frames.append(read_frame_at(video_path, float(t), meta))
-        except RuntimeError:
-            continue
-    if not frames:
-        raise RuntimeError(f"Could not decode any sample frames from {video_path}")
+    frames = sample_video_frames(
+        video_path,
+        num_samples=num_samples,
+        start_s=start_s,
+        duration_s=duration_s,
+        metadata=metadata,
+    )
     return np.median(np.stack(frames, axis=0), axis=0).astype(np.uint8)
 
 

@@ -45,6 +45,7 @@ class PipelineConfig(BaseModel):
     court_runoff_x_m: float = 0.95
     court_runoff_y_m: float = 1.2
     max_players_per_side: int = 2
+    match_type: Literal["auto", "singles", "doubles"] = "auto"
     player_max_occlusion_frames: int = 90
     player_smooth_window: int = 9
     player_hampel_window: int = 7

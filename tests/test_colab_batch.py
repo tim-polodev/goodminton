@@ -680,6 +680,23 @@ def test_colab_highlights_only_mode_probe_setup_and_run(
         highlight_only_videos=["set1.mp4"],
     )
     assert '"--allow-empty"' in batch_script
+    assert '"--match-type", str(CFG.get("match_type", "auto"))' in batch_script
+    assert '"match_type": "auto"' in batch_script
+
+    batch_singles = cr._build_batch_analyze_script(
+        folder_path="/content/drive/MyDrive/match",
+        video_names=["set1.mp4"],
+        device="cuda",
+        batch_size=32,
+        render_video=True,
+        enable_pose=True,
+        sample_fps=25.0,
+        court_alpha=0.18,
+        export_playtime=False,
+        has_local_cals_zip=False,
+        match_type="singles",
+    )
+    assert '"match_type": "singles"' in batch_singles
     assert 'shutil.copy2(json_path, local_json)' in batch_script
     assert 'if not payload.get("playtime_segments"):' not in batch_script
 

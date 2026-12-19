@@ -26,6 +26,13 @@ TOTAL_W_M = COURT_WIDTH_M + 2.0 * MARGIN_X_M   # 7.70 m
 TOTAL_H_M = COURT_LENGTH_M + 2.0 * MARGIN_Y_M  # 15.40 m (exact 1:2 aspect ratio)
 
 _SLOT_ORDER = ("Near-1", "Near-2", "Far-1", "Far-2")
+_SINGLES_SLOT_ORDER = ("Near-1", "Far-1")
+
+
+def _active_slot_order(analysis: MatchAnalysis) -> tuple[str, ...]:
+    if analysis.match_type == "singles":
+        return _SINGLES_SLOT_ORDER
+    return _SLOT_ORDER
 
 
 def _court_to_pixel(cx: float, cy: float, width_px: int, height_px: int) -> tuple[float, float]:
@@ -191,8 +198,9 @@ def extract_player_thumbnails(
     except Exception:
         return {}
 
+    slot_order = _active_slot_order(analysis)
     scored_by_slot: dict[str, list[tuple[float, float, tuple[float, float, float, float]]]] = {
-        slot: [] for slot in _SLOT_ORDER
+        slot: [] for slot in slot_order
     }
     for fp in analysis.frame_players:
         for p in fp.players:
@@ -519,7 +527,8 @@ def render_player_heatmap(
 
     active_frames, used_playtime = _select_heatmap_frames(analysis, playtime_only)
 
-    points_by_slot: dict[str, list[tuple[float, float, float]]] = {s: [] for s in _SLOT_ORDER}
+    slot_order = _active_slot_order(analysis)
+    points_by_slot: dict[str, list[tuple[float, float, float]]] = {s: [] for s in slot_order}
     all_points: list[tuple[float, float, float]] = []
 
     for fp in active_frames:
@@ -557,8 +566,9 @@ def render_player_heatmap(
         total_str = _fmt_duration(total_dur_s)
         n_rallies = len(analysis.playtime_segments)
         all_sub_bot = f"Active: {play_str} / {total_str} ({pct:.0f}%)"
+        match_label = "Singles (1v1)" if analysis.match_type == "singles" else "Doubles (2v2)"
         meta_txt = (
-            f"Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
+            f"{match_label}   |   Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
             f"Playtime: {play_str} / {total_str} ({pct:.1f}%, {n_rallies} rallies)"
         )
     else:
@@ -568,8 +578,9 @@ def render_player_heatmap(
             else analysis.video.duration_s
         )
         all_sub_bot = f"{total_frames} frames ({dur_s:.1f} s)"
+        match_label = "Singles (1v1)" if analysis.match_type == "singles" else "Doubles (2v2)"
         meta_txt = (
-            f"Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
+            f"{match_label}   |   Court: 6.10 x 13.40 m (Far top / Near bottom)   |   "
             f"Clip: {dur_s:.1f} s ({total_frames} frames)"
         )
 
@@ -589,7 +600,7 @@ def render_player_heatmap(
         )
     )
 
-    for slot in _SLOT_ORDER:
+    for slot in slot_order:
         img = thumbs.get(slot)
         title = _slot_card_title(slot, names, has_image=img is not None)
         st = stats.get(slot)
@@ -674,7 +685,7 @@ def render_player_heatmap(
         cv2.imwrite(str(all_path), all_panel)
         outputs["all"] = all_path
 
-        for slot in _SLOT_ORDER:
+        for slot in slot_order:
             slug = slot.lower().replace("-", "_")
             img = thumbs.get(slot)
             title = _slot_card_title(slot, names, has_image=img is not None)

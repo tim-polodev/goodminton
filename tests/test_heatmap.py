@@ -194,3 +194,18 @@ def test_heatmap_cli_no_names_flag(tmp_path: Path) -> None:
     assert out_png.exists()
     img = cv2.imread(str(out_png))
     assert img is not None and img.shape[1] >= 1400
+
+
+def test_render_player_heatmap_singles_renders_three_panels_and_splits(tmp_path: Path) -> None:
+    analysis = _make_sample_analysis()
+    analysis.match_type = "singles"
+    for fp in analysis.frame_players:
+        fp.players = [p for p in fp.players if p.slot_label in {"Near-1", "Far-1"}]
+
+    out_png = tmp_path / "singles_heatmap.png"
+    outputs = render_player_heatmap(analysis, out_png, split_players=True)
+    assert set(outputs.keys()) == {"combined", "all", "Near-1", "Far-1"}
+    img = cv2.imread(str(out_png))
+    assert img is not None
+    # 3 panels (~920px wide) vs 5 panels (>=1400px wide)
+    assert 850 <= img.shape[1] < 1200

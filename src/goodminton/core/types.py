@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 
 TeamSide = Literal["near", "far"]
+MatchType = Literal["singles", "doubles"]
 RallyOutcome = Literal["in_bounds", "out_of_bounds", "net_fault", "unknown"]
 
 
@@ -183,7 +184,7 @@ class MatchAnalysis(BaseModel):
 
     video: VideoMetadata
     calibration: CalibrationData
-    match_type: Literal["doubles"] = "doubles"
+    match_type: MatchType = "doubles"
     rally_count: int
     final_score_near: int
     final_score_far: int

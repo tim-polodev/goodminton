@@ -779,6 +779,7 @@ def _build_batch_analyze_script(
     highlight_pad_s: float = 0.0,
     video_game_numbers: dict[str, int] | None = None,
     highlight_only_videos: list[str] | None = None,
+    match_type: str = "auto",
 ) -> str:
     cfg = json.dumps(
         {
@@ -799,6 +800,7 @@ def _build_batch_analyze_script(
             "highlight_pad_s": highlight_pad_s,
             "video_game_numbers": video_game_numbers or {},
             "highlight_only_videos": highlight_only_videos or [],
+            "match_type": match_type,
         }
     )
     return f"""import json
@@ -953,6 +955,7 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
             "--batch-size", str(CFG["batch_size"]),
             "--shuttle-backend", "tracknetv3",
             "--court-alpha", str(CFG["court_alpha"]),
+            "--match-type", str(CFG.get("match_type", "auto")),
             "--playtime",
             "--playtime-heatmap",
             "--pose" if CFG["enable_pose"] else "--no-pose",
@@ -1164,6 +1167,7 @@ def run_colab_batch(
     sample_fps: float | None = 25.0,
     court_alpha: float = 0.18,
     export_playtime: bool = False,
+    match_type: str = "auto",
     highlights: bool | None = None,
     highlights_only: bool = False,
     highlight_score: bool = False,
@@ -1435,6 +1439,7 @@ def run_colab_batch(
                 highlight_pad_s=highlight_pad_s,
                 video_game_numbers=video_game_numbers,
                 highlight_only_videos=highlight_only_videos,
+                match_type=match_type,
             ),
             stream=True,
         )

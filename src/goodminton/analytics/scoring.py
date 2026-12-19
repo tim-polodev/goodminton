@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from goodminton.calibration.court_model import NET_Y_M, is_in_doubles_bounds
+from goodminton.calibration.court_model import NET_Y_M, is_in_doubles_bounds, is_in_singles_bounds
 from goodminton.core.interfaces import ScoreRefinerBackend
 from goodminton.core.types import (
     FramePlayers,
+    MatchType,
     PointEvent,
     RallyOutcome,
     RallySegment,
@@ -36,7 +37,10 @@ def _opponent(side: TeamSide | None) -> TeamSide | None:
     return None
 
 
-def _classify_visual_outcome(rally: RallySegment) -> tuple[RallyOutcome, TeamSide | None, tuple[float, float] | None, float]:
+def _classify_visual_outcome(
+    rally: RallySegment,
+    match_type: MatchType = "doubles",
+) -> tuple[RallyOutcome, TeamSide | None, tuple[float, float] | None, float]:
     if not rally.shots:
         return "unknown", None, None, 0.1
     last_shot = rally.shots[-1]
@@ -60,7 +64,12 @@ def _classify_visual_outcome(rally: RallySegment) -> tuple[RallyOutcome, TeamSid
         # Dropped on hitter's own side
         return "net_fault", _opponent(hitter), landing, 0.68
 
-    if is_in_doubles_bounds(lx, ly, margin_m=0.08):
+    in_bounds = (
+        is_in_singles_bounds(lx, ly, margin_m=0.08)
+        if match_type == "singles"
+        else is_in_doubles_bounds(lx, ly, margin_m=0.08)
+    )
+    if in_bounds:
         return "in_bounds", hitter, landing, 0.65
     return "out_of_bounds", _opponent(hitter), landing, 0.60
 
@@ -70,6 +79,7 @@ def score_rallies(
     video_path: str | Path = "",
     frame_players: list[FramePlayers] | None = None,
     refiner: ScoreRefinerBackend | None = None,
+    match_type: MatchType = "doubles",
 ) -> list[PointEvent]:
     """Attribute each rally point using physical outcome + BWF Next-Server cross-check."""
     points: list[PointEvent] = []
@@ -77,7 +87,9 @@ def score_rallies(
     far_score = 0
 
     for i, rally in enumerate(rallies):
-        outcome, visual_winner, landing_xy, vis_conf = _classify_visual_outcome(rally)
+        outcome, visual_winner, landing_xy, vis_conf = _classify_visual_outcome(
+            rally, match_type=match_type
+        )
         last_hitter = rally.shots[-1].hitter_side if rally.shots else None
         next_server = rallies[i + 1].serving_side if (i + 1) < len(rallies) else None
 

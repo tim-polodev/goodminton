@@ -13,15 +13,15 @@ from goodminton.analytics.scoring import NoOpScoreRefiner, score_rallies
 from goodminton.calibration.auto_detect import auto_detect_court
 from goodminton.core.config import PipelineConfig, resolve_torch_device
 from goodminton.core.interfaces import PlayerDetectorBackend, ScoreRefinerBackend, ShuttleTrackerBackend
-from goodminton.core.types import CalibrationData, FramePlayers, MatchAnalysis
+from goodminton.core.types import CalibrationData, FramePlayers, MatchAnalysis, MatchType
 from goodminton.physics.hits import detect_hits
 from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
 from goodminton.players.detector import YoloPosePlayerDetector
-from goodminton.players.slot_tracker import refine_player_tracks
+from goodminton.players.slot_tracker import detect_match_type, refine_player_tracks
 from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.shuttle.tracker import MotionBlobShuttleTracker, TrackNetV3OnnxTracker
 from goodminton.video.audio import detect_audio_hits, extract_audio_pcm
-from goodminton.video.reader import VideoReader, extract_median_frame, probe_video, resolve_effective_fps
+from goodminton.video.reader import VideoReader, probe_video, resolve_effective_fps, sample_video_frames
 from goodminton.viz.export import export_match_analysis
 from goodminton.viz.heatmap import render_player_heatmap
 from goodminton.viz.renderer import render_annotated_video
@@ -83,9 +83,10 @@ def run_analysis(
 
     t0 = time.perf_counter()
     _log("[2/6] Extracting median background (17 samples)...", verbose)
-    median_bg = extract_median_frame(
+    sample_frames = sample_video_frames(
         vpath, num_samples=17, start_s=start_s, duration_s=duration_s, metadata=meta
     )
+    median_bg = np.median(np.stack(sample_frames, axis=0), axis=0).astype(np.uint8)
     _log(f"  done in {_fmt_duration(time.perf_counter() - t0)}", verbose)
 
     t0 = time.perf_counter()
@@ -161,6 +162,25 @@ def run_analysis(
         model_cache_dir=cfg.model_cache_dir,
         enable_pose=use_pose,
     )
+
+    if cfg.match_type in ("singles", "doubles"):
+        resolved_match_type: MatchType = cfg.match_type  # type: ignore[assignment]
+        if hasattr(p_det, "set_max_per_side"):
+            p_det.set_max_per_side(1 if resolved_match_type == "singles" else cfg.max_players_per_side)  # type: ignore[attr-defined]
+        _log(f"  [MatchType] Configured: {resolved_match_type}", verbose)
+    elif hasattr(p_det, "detect_raw_batch") and sample_frames:
+        raw_samples = p_det.detect_raw_batch(sample_frames, cal, include_pose=False)  # type: ignore[attr-defined]
+        resolved_match_type, mt_diag = detect_match_type(raw_samples, cal)
+        if hasattr(p_det, "set_max_per_side"):
+            p_det.set_max_per_side(1 if resolved_match_type == "singles" else cfg.max_players_per_side)  # type: ignore[attr-defined]
+        _log(
+            f"  [MatchType] Auto-detected {resolved_match_type} "
+            f"(samples={int(mt_diag['active_frames'])}, med_players={mt_diag['median_total']:.1f}, "
+            f"frac>=3={mt_diag['frac_ge3']:.2f})",
+            verbose,
+        )
+    else:
+        resolved_match_type = "singles" if cfg.max_players_per_side == 1 else "doubles"
 
     if shuttle_tracker is not None:
         s_trk: ShuttleTrackerBackend | None = shuttle_tracker
@@ -394,7 +414,11 @@ def run_analysis(
         # 5. Point attribution & scoring
         refiner = score_refiner or NoOpScoreRefiner()
         points = score_rallies(
-            rallies, video_path=vpath, frame_players=frame_players, refiner=refiner
+            rallies,
+            video_path=vpath,
+            frame_players=frame_players,
+            refiner=refiner,
+            match_type=resolved_match_type,
         )
 
         all_launch = [
@@ -421,6 +445,7 @@ def run_analysis(
     analysis = MatchAnalysis(
         video=meta,
         calibration=cal,
+        match_type=resolved_match_type,
         rally_count=len(rallies),
         final_score_near=points[-1].near_score if points else 0,
         final_score_far=points[-1].far_score if points else 0,
