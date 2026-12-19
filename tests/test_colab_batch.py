@@ -855,3 +855,70 @@ def test_run_colab_batch_reuse_session_skips_new_and_drivemount(
     assert "stop" in subcmds
 
 
+def test_run_remote_script_retries_transient_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts = 0
+    monkeypatch.setattr(cr.time, "sleep", lambda _: None)
+
+    class FlakyTimeoutPopen:
+        def __init__(self, cmd, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                self.stdout = iter(
+                    ["ReadTimeout: HTTPSConnectionPool(host='colab.dev', port=443): Read timed out. (read timeout=10)\n"]
+                )
+                self._rc = 1
+            else:
+                self.stdout = iter(["GOODMINTON_SETUP_OK\n"])
+                self._rc = 0
+            self.returncode = self._rc
+
+        def wait(self, timeout=None) -> int:
+            return self._rc
+
+    monkeypatch.setattr(cr.subprocess, "Popen", FlakyTimeoutPopen)
+    rc, out = cr._run_remote_script("/usr/local/bin/colab", "oauth2", "sess", "print(1)", stream=False)
+    assert attempts == 2
+    assert rc == 0
+    assert "GOODMINTON_SETUP_OK" in out
+
+
+def test_upload_to_vm_retries_transient_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    attempts = 0
+    monkeypatch.setattr(cr.time, "sleep", lambda _: None)
+
+    def fake_run(cmd, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return cr.subprocess.CompletedProcess(cmd, 1, stdout="", stderr="ReadTimeout: timed out")
+        return cr.subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(cr.subprocess, "run", fake_run)
+    src = tmp_path / "goodminton_src.zip"
+    src.write_bytes(b"zipdata")
+    proc = cr._upload_to_vm("/usr/local/bin/colab", "oauth2", "sess", src, "/content/goodminton_src.zip")
+    assert attempts == 2
+    assert proc.returncode == 0
+
+
+def test_build_batch_analyze_script_includes_overwrite_and_resume_check() -> None:
+    script = cr._build_batch_analyze_script(
+        folder_path="/content/drive/MyDrive/Matches",
+        video_names=["set1.mp4"],
+        device="cuda",
+        batch_size=32,
+        render_video=True,
+        enable_pose=True,
+        sample_fps=25.0,
+        court_alpha=0.18,
+        export_playtime=False,
+        has_local_cals_zip=False,
+        generate_highlights=True,
+        overwrite=False,
+    )
+    assert '"overwrite": false' in script
+    assert "outputs already present on Drive" in script
+
+
+

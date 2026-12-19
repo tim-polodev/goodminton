@@ -20,6 +20,14 @@ import typer
 from goodminton.video.reader import resolve_effective_fps
 
 _VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi"}
+_TRANSIENT_EXEC_ERRORS = (
+    "Connection was lost",
+    "ReadTimeout",
+    "Read timed out",
+    "ConnectTimeout",
+    "ConnectionError",
+    "RemoteDisconnected",
+)
 
 
 @dataclass(frozen=True)
@@ -780,6 +788,7 @@ def _build_batch_analyze_script(
     video_game_numbers: dict[str, int] | None = None,
     highlight_only_videos: list[str] | None = None,
     match_type: str = "auto",
+    overwrite: bool = False,
 ) -> str:
     cfg = json.dumps(
         {
@@ -801,6 +810,7 @@ def _build_batch_analyze_script(
             "video_game_numbers": video_game_numbers or {},
             "highlight_only_videos": highlight_only_videos or [],
             "match_type": match_type,
+            "overwrite": overwrite,
         }
     )
     return f"""import json
@@ -911,12 +921,31 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
     print(f"[{{idx}}/{{total_n}}] Processing {{vname}} (Game {{game_num}})", flush=True)
     print("=" * 72, flush=True)
     try:
+        hl_name = f"game_{{game_num}}_{{stem}}_highlight.mp4"
+        vname_hl_only = vname in HIGHLIGHT_ONLY
+        if not CFG.get("overwrite"):
+            has_json = (ANALYTICS_DIR / f"{{stem}}_match_analysis.json").is_file()
+            has_vid = (not CFG["render_video"]) or (ANALYTICS_DIR / f"{{stem}}_annotated.mp4").is_file()
+            has_hl = (not CFG.get("generate_highlights")) or (HIGHLIGHTS_DIR / hl_name).is_file()
+            if has_json and has_vid and has_hl:
+                print(f"Skipping {{vname}} (Game {{game_num}}): outputs already present on Drive.", flush=True)
+                results.append({{
+                    "video": vname,
+                    "status": "skipped",
+                    "elapsed_s": 0.0,
+                    "files": [],
+                    "highlight_file": hl_name if CFG.get("generate_highlights") else None,
+                }})
+                continue
+            if has_json and has_vid and CFG.get("generate_highlights") and not has_hl:
+                vname_hl_only = True
+
         shutil.copy2(src_v, local_v)
         local_out.mkdir(parents=True, exist_ok=True)
         copied = []
         hl_file = None
 
-        if vname in HIGHLIGHT_ONLY:
+        if vname_hl_only:
             json_src = ANALYTICS_DIR / f"{{stem}}_match_analysis.json"
             if not json_src.is_file():
                 raise RuntimeError(f"Expected existing analysis JSON for highlight-only video: {{json_src}}")
@@ -1087,17 +1116,44 @@ def _run_remote_script(
                 rc = proc.wait()
 
             combined = "".join(lines)
-            if (conn_lost or (rc != 0 and "Connection was lost" in combined)) and attempt < max_retries:
+            if (
+                conn_lost or (rc != 0 and any(tok in combined for tok in _TRANSIENT_EXEC_ERRORS))
+            ) and attempt < max_retries:
                 typer.echo(
-                    f"[colab] Transient connection loss during remote exec; retrying ({attempt}/{max_retries - 1})...",
+                    f"[colab] Transient network error during remote exec; retrying ({attempt}/{max_retries - 1})...",
                     err=True,
                 )
-                time.sleep(retry_delay_s)
+                time.sleep(retry_delay_s * attempt)
                 continue
             return rc, combined
         return rc, combined
     finally:
         script_path.unlink(missing_ok=True)
+
+
+def _upload_to_vm(
+    colab_bin: str,
+    auth: str,
+    session: str,
+    local_path: Path,
+    remote_path: str,
+    max_retries: int = 3,
+    retry_delay_s: float = 3.0,
+) -> subprocess.CompletedProcess[str]:
+    """Upload a local file to the Colab VM with exponential-ish retry backoff."""
+    cmd = [colab_bin, "--auth", auth, "upload", "-s", session, str(local_path), remote_path]
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, max(1, max_retries) + 1):
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 or attempt >= max_retries:
+            return proc
+        typer.echo(
+            f"[colab] Transient upload failure for {local_path.name}; retrying ({attempt}/{max_retries - 1})...",
+            err=True,
+        )
+        time.sleep(retry_delay_s * attempt)
+    assert proc is not None
+    return proc
 
 
 def _extract_sentinel_json(output: str, prefix: str) -> dict | None:
@@ -1365,11 +1421,12 @@ def run_colab_batch(
             tmp_path = Path(tmpdir)
             repo_zip = build_repo_zip(eff_root, tmp_path / "goodminton_src.zip")
             typer.echo(f"\n[4/5] Uploading Goodminton source ({repo_zip.stat().st_size / 1024:.0f} KB) & installing on VM...")
-            up_proc = subprocess.run(
-                [colab_bin, "--auth", auth, "upload", "-s", session_name, str(repo_zip), "/content/goodminton_src.zip"],
-                capture_output=True,
-                text=True,
-                check=False,
+            up_proc = _upload_to_vm(
+                colab_bin,
+                auth,
+                session_name,
+                repo_zip,
+                "/content/goodminton_src.zip",
             )
             if up_proc.returncode != 0:
                 raise RuntimeError(f"Failed to upload source zip: {up_proc.stderr or up_proc.stdout}")
@@ -1386,14 +1443,12 @@ def run_colab_batch(
                     with zipfile.ZipFile(cals_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                         for cp in matching_cals:
                             zf.write(cp, arcname=cp.name)
-                    up_cal = subprocess.run(
-                        [
-                            colab_bin, "--auth", auth, "upload", "-s", session_name,
-                            str(cals_zip), "/content/local_calibrations.zip",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                    up_cal = _upload_to_vm(
+                        colab_bin,
+                        auth,
+                        session_name,
+                        cals_zip,
+                        "/content/local_calibrations.zip",
                     )
                     if up_cal.returncode == 0:
                         has_local_cals_zip = True
@@ -1440,6 +1495,7 @@ def run_colab_batch(
                 video_game_numbers=video_game_numbers,
                 highlight_only_videos=highlight_only_videos,
                 match_type=match_type,
+                overwrite=overwrite,
             ),
             stream=True,
         )
