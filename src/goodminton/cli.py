@@ -938,6 +938,11 @@ def colab_batch_cmd(
         "--highlights-only",
         help="Only generate highlight videos from existing analytics/<stem>_match_analysis.json without running tracking.",
     ),
+    render_only: bool = typer.Option(
+        False,
+        "--render-only",
+        help="Only re-render <stem>_annotated.mp4 from existing analytics/<stem>_match_analysis.json without running tracking.",
+    ),
     highlight_score: bool = typer.Option(
         False,
         "--highlight-score/--no-highlight-score",
@@ -1009,6 +1014,7 @@ def colab_batch_cmd(
         match_type=match_type,
         highlights=highlights,
         highlights_only=highlights_only,
+        render_only=render_only,
         highlight_score=highlight_score,
         highlight_minimap=highlight_minimap,
         highlight_overlays=highlight_overlays,

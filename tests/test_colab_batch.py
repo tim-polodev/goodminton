@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import typer
 
 from goodminton import colab_runner as cr
 
@@ -992,6 +993,128 @@ def test_estimate_batch_cost_matches_measured_l4_benchmarks() -> None:
         generate_highlights=True,
     )
     assert hl_est.total_runtime_s == pytest.approx(1642.0, rel=0.20)
+
+
+def test_colab_render_only_mode_probe_cost_setup_and_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ast
+
+    # 1. Probe script with render_only=True requires match_analysis.json and marks render_only=True
+    probe_rnd = cr._build_probe_script(
+        None, "match", render_video=True, overwrite=True, render_only=True
+    )
+    ast.parse(probe_rnd)
+    assert '"render_only": true' in probe_rnd
+    assert "only_rnd_mode = bool(CFG.get(\"render_only\"))" in probe_rnd
+
+    # 2. Cost table shows RND-ONLY and scales by render_fps + 35s
+    l4 = cr.get_vm_spec("L4")
+    v = cr.VideoProbeInfo(
+        name="set1.mp4",
+        stem="set1",
+        path="/content/drive/MyDrive/match/set1.mp4",
+        size_bytes=1_500_000_000,
+        width=1920,
+        height=1080,
+        fps=29.97,
+        duration_s=520.0,
+        nb_frames=15598,
+        skip=False,
+        game_number=1,
+        render_only=True,
+    )
+    est = cr.estimate_batch_cost([v], l4, live_cu_per_hr=2.73, setup_overhead_s=45.0)
+    assert est.items[0].est_runtime_s == pytest.approx((15598 / l4.render_fps) + 35.0)
+    assert "RND-ONLY" in cr.format_cost_table(est, balance_cu=1423.27)
+
+    # 3. Batch script uses `goodminton render` with --no-heatmap --no-update-json
+    batch_script = cr._build_batch_analyze_script(
+        folder_path="/content/drive/MyDrive/match",
+        video_names=["set1.mp4"],
+        device="cuda",
+        batch_size=32,
+        render_video=True,
+        enable_pose=True,
+        sample_fps=25.0,
+        court_alpha=0.18,
+        export_playtime=False,
+        has_local_cals_zip=False,
+        render_only_videos=["set1.mp4"],
+        overwrite=True,
+    )
+    ast.parse(batch_script)
+    assert '"render_only_videos": ["set1.mp4"]' in batch_script
+    assert '"render", str(local_v), str(local_json)' in batch_script
+    assert '"--no-heatmap"' in batch_script
+    assert '"--no-update-json"' in batch_script
+
+    # 4. End-to-end run_colab_batch with render_only=True uses lightweight setup and skips highlights
+    repo = _make_fake_repo(tmp_path)
+    rnd_probe = {
+        "found": True,
+        "resolved_path": "/content/drive/MyDrive/Cau long 19122026",
+        "gpu": "NVIDIA L4, 23034 MiB",
+        "top_dirs": [],
+        "videos": [
+            {
+                "name": "set1.mp4",
+                "stem": "set1",
+                "path": "/content/drive/MyDrive/Cau long 19122026/set1.mp4",
+                "size_bytes": 1_500_000_000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 29.97,
+                "duration_s": 520.0,
+                "nb_frames": 15598,
+                "skip": False,
+                "skip_reason": "",
+                "game_number": 1,
+                "highlight_only": False,
+                "render_only": True,
+            }
+        ],
+    }
+    _mock_colab_env(monkeypatch, rnd_probe)
+    captured: list[str] = []
+    mock_popen_cls = cr.subprocess.Popen
+
+    class RecordingPopen(mock_popen_cls):  # type: ignore[valid-type,misc]
+        def __init__(self, cmd, **kwargs):
+            script_path = Path(cmd[cmd.index("-f") + 1])
+            captured.append(script_path.read_text(encoding="utf-8"))
+            super().__init__(cmd, **kwargs)
+
+    monkeypatch.setattr(cr.subprocess, "Popen", RecordingPopen)
+
+    # Mutual exclusion check
+    with pytest.raises(typer.BadParameter, match="cannot be used together"):
+        cr.run_colab_batch(
+            drive_folder="1uQhi04ji1pSc3mvv63q5e2IBw8pudBNq",
+            gpu="L4",
+            highlights_only=True,
+            render_only=True,
+            repo_root=repo,
+            assume_yes=True,
+        )
+
+    res = cr.run_colab_batch(
+        drive_folder="1uQhi04ji1pSc3mvv63q5e2IBw8pudBNq",
+        gpu="L4",
+        session="rnd-only-test",
+        calibrations_dir=None,
+        repo_root=repo,
+        assume_yes=True,
+        render_only=True,
+        overwrite=True,
+    )
+    assert res["ran"] is True
+    setup_sent = next(s for s in captured if "GOODMINTON_SETUP_OK" in s)
+    assert "ultralytics" not in setup_sent
+    batch_sent = next(s for s in captured if "GOODMINTON_BATCH_SUMMARY:" in s)
+    assert '"render_only_videos": ["set1.mp4"]' in batch_sent
+    assert '"generate_highlights": false' in batch_sent
+
 
 
 

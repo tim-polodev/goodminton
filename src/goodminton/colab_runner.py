@@ -146,6 +146,7 @@ class VideoProbeInfo:
     skip_reason: str = ""
     game_number: int = 0
     highlight_only: bool = False
+    render_only: bool = False
 
 
 @dataclass
@@ -309,6 +310,8 @@ def estimate_video_runtime_s(
     """Estimate analysis + render duration (seconds) for one video on `spec`."""
     fps = video.fps if video.fps > 0 else 30.0
     nb_frames = video.nb_frames if video.nb_frames > 0 else max(1, int(round(video.duration_s * fps)))
+    if video.render_only:
+        return (float(nb_frames) / max(1.0, spec.render_fps)) + 35.0
     if generate_highlights or video.highlight_only:
         hl_fps = max(1.0, spec.render_fps * 1.25)
         hl_s = (float(nb_frames) * 0.50 / hl_fps) + max(0.0, video.duration_s) * 0.15
@@ -404,7 +407,11 @@ def format_cost_table(est: BatchCostEstimate, balance_cu: float | None = None) -
         res_fps = f"{v.width}x{v.height}@{v.fps:.0f}"
         size_mb = v.size_bytes / (1024.0 * 1024.0)
         size_str = f"{size_mb / 1024.0:.2f}GB" if size_mb >= 1024.0 else f"{size_mb:.0f}MB"
-        status = "SKIP" if v.skip else ("HL-ONLY" if v.highlight_only else "RUN")
+        status = (
+            "SKIP"
+            if v.skip
+            else ("RND-ONLY" if v.render_only else ("HL-ONLY" if v.highlight_only else "RUN"))
+        )
         t_str = "-" if v.skip else _fmt_mmss(item.est_runtime_s)
         cu_str = "-" if v.skip else f"{item.est_cu:.2f}"
         lines.append(
@@ -466,6 +473,7 @@ def _build_probe_script(
     overwrite: bool,
     highlights: bool | None = None,
     highlights_only: bool = False,
+    render_only: bool = False,
 ) -> str:
     cfg = json.dumps(
         {
@@ -475,6 +483,7 @@ def _build_probe_script(
             "overwrite": overwrite,
             "highlights": highlights,
             "highlights_only": highlights_only,
+            "render_only": render_only,
             "video_exts": sorted(_VIDEO_EXTS),
         }
     )
@@ -616,7 +625,16 @@ else:
         candidate_paths.append((p, sz))
 
     only_hl_mode = bool(CFG.get("highlights_only"))
-    eff_highlights = True if only_hl_mode else ((len(candidate_paths) > 1) if CFG.get("highlights") is None else bool(CFG.get("highlights")))
+    only_rnd_mode = bool(CFG.get("render_only"))
+    eff_highlights = (
+        False
+        if only_rnd_mode
+        else (
+            True
+            if only_hl_mode
+            else ((len(candidate_paths) > 1) if CFG.get("highlights") is None else bool(CFG.get("highlights")))
+        )
+    )
     videos = []
     for game_num, (p, sz) in enumerate(candidate_paths, start=1):
         w, h, fps, dur, nb = _probe_video(p)
@@ -624,7 +642,20 @@ else:
         has_vid = (analytics_dir / f"{{p.stem}}_annotated.mp4").is_file()
         has_json = (analytics_dir / f"{{p.stem}}_match_analysis.json").is_file()
         hl_path = highlights_dir / f"game_{{game_num}}_{{p.stem}}_highlight.mp4"
-        if only_hl_mode:
+        render_only_v = False
+        if only_rnd_mode:
+            highlight_only = False
+            if not has_json:
+                skip = True
+                skip_reason = "no analytics JSON"
+            elif (not CFG["overwrite"]) and has_vid:
+                skip = True
+                skip_reason = "already in analytics/"
+            else:
+                skip = False
+                render_only_v = True
+                skip_reason = ""
+        elif only_hl_mode:
             if not has_json:
                 skip = True
                 highlight_only = False
@@ -660,6 +691,7 @@ else:
             "skip_reason": skip_reason,
             "game_number": game_num,
             "highlight_only": highlight_only,
+            "render_only": render_only_v,
         }})
     payload = {{
         "found": True,
@@ -799,6 +831,7 @@ def _build_batch_analyze_script(
     highlight_pad_s: float = 0.0,
     video_game_numbers: dict[str, int] | None = None,
     highlight_only_videos: list[str] | None = None,
+    render_only_videos: list[str] | None = None,
     match_type: str = "auto",
     overwrite: bool = False,
 ) -> str:
@@ -821,6 +854,7 @@ def _build_batch_analyze_script(
             "highlight_pad_s": highlight_pad_s,
             "video_game_numbers": video_game_numbers or {},
             "highlight_only_videos": highlight_only_videos or [],
+            "render_only_videos": render_only_videos or [],
             "match_type": match_type,
             "overwrite": overwrite,
         }
@@ -842,6 +876,7 @@ HIGHLIGHTS_DIR = FOLDER / "highlights"
 if CFG.get("generate_highlights"):
     HIGHLIGHTS_DIR.mkdir(parents=True, exist_ok=True)
 HIGHLIGHT_ONLY = set(CFG.get("highlight_only_videos") or [])
+RENDER_ONLY = set(CFG.get("render_only_videos") or [])
 GAME_NUMBERS = CFG.get("video_game_numbers") or {{}}
 WORK_DIR = Path("/content/work")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -933,6 +968,45 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
     print(f"[{{idx}}/{{total_n}}] Processing {{vname}} (Game {{game_num}})", flush=True)
     print("=" * 72, flush=True)
     try:
+        if vname in RENDER_ONLY:
+            out_name = f"{{stem}}_annotated.mp4"
+            if (not CFG.get("overwrite")) and (ANALYTICS_DIR / out_name).is_file():
+                print(f"Skipping {{vname}} (Game {{game_num}}): {{out_name}} already present on Drive.", flush=True)
+                results.append({{
+                    "video": vname,
+                    "status": "skipped",
+                    "elapsed_s": 0.0,
+                    "files": [],
+                    "highlight_file": None,
+                }})
+                continue
+            json_src = ANALYTICS_DIR / f"{{stem}}_match_analysis.json"
+            if not json_src.is_file():
+                raise RuntimeError(f"Expected existing analysis JSON for render-only video: {{json_src}}")
+            shutil.copy2(src_v, local_v)
+            local_out.mkdir(parents=True, exist_ok=True)
+            local_json = local_out / f"{{stem}}_match_analysis.json"
+            shutil.copy2(json_src, local_json)
+            out_mp4 = local_out / out_name
+            rc_rnd = _stream_cmd(
+                [
+                    sys.executable, "-m", "goodminton.cli",
+                    "render", str(local_v), str(local_json),
+                    "--output", str(out_mp4),
+                    "--court-alpha", str(CFG["court_alpha"]),
+                    "--no-heatmap",
+                    "--no-update-json",
+                ],
+                cwd=WORK_DIR,
+            )
+            if rc_rnd != 0 or not out_mp4.is_file():
+                raise RuntimeError(f"goodminton render failed for {{vname}} (exit {{rc_rnd}})")
+            shutil.copy2(out_mp4, ANALYTICS_DIR / out_name)
+            elapsed = time.perf_counter() - t0
+            print(f"Saved re-rendered video to {{ANALYTICS_DIR}}: {{out_name}} ({{elapsed:.1f}}s)", flush=True)
+            results.append({{"video": vname, "status": "ok", "elapsed_s": round(elapsed, 1), "files": [out_name], "highlight_file": None}})
+            continue
+
         hl_name = f"game_{{game_num}}_{{stem}}_highlight.mp4"
         vname_hl_only = vname in HIGHLIGHT_ONLY
         if not CFG.get("overwrite"):
@@ -1238,6 +1312,7 @@ def run_colab_batch(
     match_type: str = "auto",
     highlights: bool | None = None,
     highlights_only: bool = False,
+    render_only: bool = False,
     highlight_score: bool = False,
     highlight_minimap: bool = False,
     highlight_overlays: bool = False,
@@ -1264,6 +1339,8 @@ def run_colab_batch(
         raise typer.BadParameter("DRIVE_FOLDER is required unless --list-vms is passed.")
     if reuse_session and not session:
         raise typer.BadParameter("--session is required when --reuse-session is set.")
+    if highlights_only and render_only:
+        raise typer.BadParameter("--highlights-only and --render-only cannot be used together.")
 
     ask_text = prompt_fn or (lambda msg, default=None: typer.prompt(msg, default=default))
     ask_confirm = confirm_fn or (lambda msg, default=True: typer.confirm(msg, default=default))
@@ -1356,6 +1433,7 @@ def run_colab_batch(
                     overwrite=overwrite,
                     highlights=highlights,
                     highlights_only=highlights_only,
+                    render_only=render_only,
                 ),
                 stream=False,
             )
@@ -1388,14 +1466,25 @@ def run_colab_batch(
             typer.echo("No video files (.mp4/.mov/.mkv/.avi >= 5 MB) found in this folder.")
             return {"resolved_path": resolved_folder, "videos": [], "ran": False}
 
-        eff_highlights = True if highlights_only else ((len(videos) > 1) if highlights is None else bool(highlights))
+        eff_highlights = (
+            False
+            if render_only
+            else (
+                True
+                if highlights_only
+                else ((len(videos) > 1) if highlights is None else bool(highlights))
+            )
+        )
         video_game_numbers = {
             v.name: (v.game_number if v.game_number > 0 else idx)
             for idx, v in enumerate(videos, start=1)
         }
         highlight_only_videos = [v.name for v in videos if not v.skip and v.highlight_only]
+        render_only_videos = [v.name for v in videos if not v.skip and v.render_only]
         to_run_videos = [v.name for v in videos if not v.skip]
         all_highlight_only = bool(to_run_videos) and all(v.highlight_only for v in videos if not v.skip)
+        all_render_only = bool(to_run_videos) and all(v.render_only for v in videos if not v.skip)
+        all_lightweight = all_highlight_only or all_render_only
 
         live_usage = fetch_colab_usage(colab_bin, auth=auth)
         live_rate = live_usage.rate_cu_per_hr if live_usage else None
@@ -1408,13 +1497,15 @@ def run_colab_batch(
             render_video=render_video,
             sample_fps=sample_fps,
             enable_pose=enable_pose,
-            setup_overhead_s=45.0 if all_highlight_only else 150.0,
+            setup_overhead_s=45.0 if all_lightweight else 150.0,
             generate_highlights=eff_highlights,
         )
         typer.echo("\n" + format_cost_table(est, balance_cu=balance))
 
         if not to_run_videos:
-            if highlights_only:
+            if render_only:
+                done_msg = "analytics/ (annotated MP4s already present, or missing analytics JSON)"
+            elif highlights_only:
                 done_msg = "highlights/ (or missing analytics JSON)"
             else:
                 done_msg = "analytics/ and highlights/" if eff_highlights else "analytics/"
@@ -1448,7 +1539,7 @@ def run_colab_batch(
                 matching_cals = [
                     calibrations_dir / f"{v.stem}.json"
                     for v in videos
-                    if not v.skip and not v.highlight_only and (calibrations_dir / f"{v.stem}.json").is_file()
+                    if not v.skip and not v.highlight_only and not v.render_only and (calibrations_dir / f"{v.stem}.json").is_file()
                 ]
                 if matching_cals:
                     cals_zip = tmp_path / "local_calibrations.zip"
@@ -1471,13 +1562,17 @@ def run_colab_batch(
             colab_bin,
             auth,
             session_name,
-            _build_setup_script(use_gpu=(eff_device == "cuda"), lightweight=all_highlight_only),
+            _build_setup_script(use_gpu=(eff_device == "cuda"), lightweight=all_lightweight),
             stream=True,
         )
         if rc_setup != 0 or "GOODMINTON_SETUP_OK" not in setup_out:
             raise RuntimeError(f"Remote setup failed (exit code {rc_setup})")
 
-        if all_highlight_only:
+        if all_render_only:
+            typer.echo(
+                f"\n[5/5] Re-rendering annotated videos for {len(to_run_videos)} video(s) from existing analytics -> {resolved_folder}/analytics/ ..."
+            )
+        elif all_highlight_only:
             typer.echo(
                 f"\n[5/5] Generating highlights for {len(to_run_videos)} video(s) from existing analytics -> {resolved_folder}/highlights/ ..."
             )
@@ -1506,6 +1601,7 @@ def run_colab_batch(
                 highlight_pad_s=highlight_pad_s,
                 video_game_numbers=video_game_numbers,
                 highlight_only_videos=highlight_only_videos,
+                render_only_videos=render_only_videos,
                 match_type=match_type,
                 overwrite=overwrite,
             ),

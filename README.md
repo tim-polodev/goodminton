@@ -348,6 +348,7 @@ goodminton colab-batch [DRIVE_FOLDER] [OPTIONS]
 | `--match-type` | `auto\|singles\|doubles` | `auto` | Auto-detect `1v1` (`singles`) vs `2v2` (`doubles`), or force one |
 | `--highlights` / `--no-highlights` | `BOOL` | `None` *(auto on multi-video)* | Generate non-idle game highlight MP4s in `<drive_folder>/highlights/` (`game_1_<stem>_highlight.mp4`, ...) |
 | `--highlights-only` | `BOOL` | `False` | Only generate highlight videos from existing `analytics/<stem>_match_analysis.json` without running tracking |
+| `--render-only` | `BOOL` | `False` | Only re-render `<stem>_annotated.mp4` from existing `analytics/<stem>_match_analysis.json` without running tracking |
 | `--highlight-score` / `--no-highlight-score` | `BOOL` | `--no-highlight-score` | Show score HUD on highlight videos |
 | `--highlight-minimap` / `--no-highlight-minimap` | `BOOL` | `--no-highlight-minimap` | Show 2D minimap on highlight videos |
 | `--highlight-overlays` / `--no-highlight-overlays` | `BOOL` | `--no-highlight-overlays` | Show court lines, player boxes, shuttle trail, and playtime HUD on highlight videos |
