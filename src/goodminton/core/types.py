@@ -25,6 +25,10 @@ class VideoMetadata(BaseModel):
     nb_frames: int
     has_audio: bool = True
     audio_sample_rate: int | None = None
+    video_bit_rate: int | None = None
+    audio_bit_rate: int | None = None
+    video_codec: str | None = None
+    pix_fmt: str | None = None
 
 
 class CalibrationData(BaseModel):

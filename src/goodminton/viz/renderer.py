@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import tempfile
 import time
 from collections import deque
 from pathlib import Path
@@ -19,7 +20,7 @@ from goodminton.calibration.court_model import (
     NET_Y_M,
 )
 from goodminton.calibration.geometry import _sample_line_polyline, draw_court_overlay
-from goodminton.core.types import MatchAnalysis, PlayerDetection, PlaytimeSegment, ShotMetrics
+from goodminton.core.types import MatchAnalysis, PlayerDetection, PlaytimeSegment, ShotMetrics, VideoMetadata
 from goodminton.video.reader import VideoReader, probe_video
 
 
@@ -264,6 +265,73 @@ def _draw_playtime_badge(
     )
 
 
+def _draw_score_hud(
+    frame: np.ndarray,
+    analysis: MatchAnalysis,
+    ts: float,
+    all_shots: list[ShotMetrics],
+    points_by_rally: dict[int, object],
+) -> ShotMetrics | None:
+    """Draw top score/rally HUD banner and return the active or latest shot."""
+    h, w = frame.shape[:2]
+    current_rally = None
+    completed_rallies = 0
+    near_sc, far_sc = 0, 0
+    for r in analysis.rallies:
+        if r.start_s <= ts <= r.end_s:
+            current_rally = r
+        if ts >= r.end_s:
+            completed_rallies += 1
+            pt = points_by_rally.get(r.rally_idx)
+            if pt is not None:
+                near_sc, far_sc = pt.near_score, pt.far_score  # type: ignore[attr-defined]
+
+    active_shot: ShotMetrics | None = None
+    for s in all_shots:
+        if s.start_s <= ts <= s.end_s:
+            active_shot = s
+            break
+        if s.end_s <= ts:
+            active_shot = s
+
+    hud = frame.copy()
+    cv2.rectangle(hud, (12, 12), (w - 12, 80), (15, 22, 28), -1)
+    cv2.addWeighted(hud, 0.75, frame, 0.25, 0, frame)
+
+    rally_num = (current_rally.rally_idx + 1) if current_rally else completed_rallies
+    spd_txt = (
+        f"{active_shot.launch_speed_kmh:.0f} km/h"
+        if active_shot and active_shot.launch_speed_kmh is not None
+        else "—"
+    )
+    peak_txt = (
+        f"{analysis.peak_shuttle_speed_kmh:.0f} km/h"
+        if analysis.peak_shuttle_speed_kmh is not None
+        else "—"
+    )
+    cv2.putText(
+        frame,
+        f"SCORE  Near {near_sc} - {far_sc} Far   |   Rallies: {rally_num}/{analysis.rally_count}",
+        (28, 42),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.72,
+        (240, 248, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame,
+        f"Shot Speed: {spd_txt}   |   Peak: {peak_txt}",
+        (28, 68),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.58,
+        (56, 230, 170),
+        2,
+        cv2.LINE_AA,
+    )
+    return active_shot
+
+
 def _nvenc_is_usable() -> bool:
     """Verify h264_nvenc actually initializes on the host GPU (not merely listed by ffmpeg)."""
     try:
@@ -294,7 +362,11 @@ def _nvenc_is_usable() -> bool:
         return False
 
 
-def _select_video_encoder_args(preferred: str = "auto") -> list[str]:
+def _select_video_encoder_args(
+    preferred: str = "auto",
+    match_source_quality: bool = False,
+    source_meta: VideoMetadata | None = None,
+) -> list[str]:
     """Select hardware H.264 encoder (VideoToolbox on macOS, NVENC on CUDA) or multi-threaded libx264."""
     if preferred in ("auto", "videotoolbox", "nvenc"):
         encoders = ""
@@ -310,13 +382,40 @@ def _select_video_encoder_args(preferred: str = "auto") -> list[str]:
             encoders = ""
 
         if "h264_videotoolbox" in encoders and preferred in ("auto", "videotoolbox"):
+            if match_source_quality:
+                if source_meta is not None and source_meta.video_bit_rate and source_meta.video_bit_rate > 0:
+                    codec = (source_meta.video_codec or "").lower()
+                    scale = 1.15 if codec in {"hevc", "h265", "av1", "vp9"} else 1.0
+                    target_bps = max(1_000_000, int(round(source_meta.video_bit_rate * scale)))
+                    bv = str(target_bps)
+                else:
+                    bv = "25M"
+                return ["-c:v", "h264_videotoolbox", "-b:v", bv, "-allow_sw", "1", "-pix_fmt", "yuv420p"]
             return ["-c:v", "h264_videotoolbox", "-b:v", "8M", "-allow_sw", "1", "-pix_fmt", "yuv420p"]
 
         if "h264_nvenc" in encoders and preferred in ("auto", "nvenc"):
             if _nvenc_is_usable():
+                if match_source_quality:
+                    return ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "15", "-b:v", "0", "-pix_fmt", "yuv420p"]
                 return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0", "-pix_fmt", "yuv420p"]
 
+    if match_source_quality:
+        return ["-c:v", "libx264", "-threads", "0", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p"]
     return ["-c:v", "libx264", "-threads", "0", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"]
+
+
+def _select_audio_bitrate(
+    source_meta: VideoMetadata | None = None,
+    match_source_quality: bool = False,
+) -> str:
+    """Select AAC audio bitrate, matching source bitrate when `match_source_quality=True`."""
+    if not match_source_quality:
+        return "192k"
+    if source_meta is not None and source_meta.audio_bit_rate and source_meta.audio_bit_rate > 0:
+        clamped = max(128_000, min(320_000, int(source_meta.audio_bit_rate)))
+        kbps = int(round(clamped / 1000.0))
+        return f"{kbps}k"
+    return "256k"
 
 
 def render_annotated_video(
@@ -480,62 +579,7 @@ def render_annotated_video(
 
                 active_shot: ShotMetrics | None = None
                 if show_score_hud:
-                    # Determine current rally, score, and active/latest shot speed
-                    current_rally = None
-                    completed_rallies = 0
-                    near_sc, far_sc = 0, 0
-                    for r in analysis.rallies:
-                        if r.start_s <= ts <= r.end_s:
-                            current_rally = r
-                        if ts >= r.end_s:
-                            completed_rallies += 1
-                            pt = points_by_rally.get(r.rally_idx)
-                            if pt is not None:
-                                near_sc, far_sc = pt.near_score, pt.far_score
-
-                    for s in all_shots:
-                        if s.start_s <= ts <= s.end_s:
-                            active_shot = s
-                            break
-                        if s.end_s <= ts:
-                            active_shot = s
-
-                    # Top HUD bar
-                    hud = canvas.copy()
-                    cv2.rectangle(hud, (12, 12), (w - 12, 80), (15, 22, 28), -1)
-                    cv2.addWeighted(hud, 0.75, canvas, 0.25, 0, canvas)
-
-                    rally_num = (current_rally.rally_idx + 1) if current_rally else completed_rallies
-                    spd_txt = (
-                        f"{active_shot.launch_speed_kmh:.0f} km/h"
-                        if active_shot and active_shot.launch_speed_kmh is not None
-                        else "—"
-                    )
-                    peak_txt = (
-                        f"{analysis.peak_shuttle_speed_kmh:.0f} km/h"
-                        if analysis.peak_shuttle_speed_kmh is not None
-                        else "—"
-                    )
-                    cv2.putText(
-                        canvas,
-                        f"SCORE  Near {near_sc} - {far_sc} Far   |   Rallies: {rally_num}/{analysis.rally_count}",
-                        (28, 42),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.72,
-                        (240, 248, 255),
-                        2,
-                        cv2.LINE_AA,
-                    )
-                    cv2.putText(
-                        canvas,
-                        f"Shot Speed: {spd_txt}   |   Peak: {peak_txt}",
-                        (28, 68),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.58,
-                        (56, 230, 170),
-                        2,
-                        cv2.LINE_AA,
-                    )
+                    active_shot = _draw_score_hud(canvas, analysis, ts, all_shots, points_by_rally)
 
                 if show_playtime_hud and analysis.playtime_segments:
                     segs = analysis.playtime_segments
@@ -608,6 +652,111 @@ def render_annotated_video(
     return out_path
 
 
+def _export_segments_and_concat(
+    vpath: Path,
+    out_path: Path,
+    intervals: list[tuple[float, float]],
+    has_audio: bool,
+    enc_args: list[str],
+    audio_bitrate: str,
+    log_prefix: str = "[Export]",
+    overlay_png: Path | None = None,
+    overlay_xy: tuple[int, int] | None = None,
+    verbose: bool = True,
+) -> None:
+    """Encode each interval independently with fast input seeking (O(1) RAM) and concat losslessly."""
+    n_seg = len(intervals)
+    t0 = time.perf_counter()
+    last_log = t0
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_dir = Path(tmpdir)
+        seg_paths: list[Path] = []
+        for idx, (a, b) in enumerate(intervals):
+            seg_dur = max(1e-3, b - a)
+            seg_out = out_path if n_seg == 1 else (tmp_dir / f"seg_{idx:04d}.mp4")
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{a:.4f}",
+                "-t",
+                f"{seg_dur:.4f}",
+                "-i",
+                str(vpath),
+            ]
+            if overlay_png is not None and overlay_xy is not None:
+                bx, by = overlay_xy
+                cmd.extend(
+                    [
+                        "-i",
+                        str(overlay_png),
+                        "-filter_complex",
+                        f"[0:v:0][1:v]overlay=x={bx}:y={by}:format=yuv420[outv]",
+                        "-map",
+                        "[outv]",
+                    ]
+                )
+            else:
+                cmd.extend(["-map", "0:v:0"])
+            if has_audio:
+                cmd.extend(["-map", "0:a:0", "-c:a", "aac", "-b:a", audio_bitrate])
+            cmd.extend(enc_args)
+            cmd.extend(["-video_track_timescale", "90000"])
+            if n_seg == 1:
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.append(str(seg_out))
+
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg segment {idx + 1}/{n_seg} failed (exit {proc.returncode}): {proc.stderr}"
+                )
+            seg_paths.append(seg_out)
+
+            now = time.perf_counter()
+            if verbose and n_seg > 1 and ((now - last_log) >= 5.0 or idx == n_seg - 1):
+                elapsed = max(1e-3, now - t0)
+                done = idx + 1
+                pct = 100.0 * done / n_seg
+                eta = max(0.0, (n_seg - done) * (elapsed / done))
+                print(
+                    f"  {log_prefix} Segment {done}/{n_seg} ({pct:.0f}%) | "
+                    f"elapsed {_fmt_duration(elapsed)} | ETA {_fmt_duration(eta)}",
+                    flush=True,
+                )
+                last_log = now
+
+        if n_seg > 1:
+            concat_list = tmp_dir / "segments.txt"
+            concat_list.write_text(
+                "\n".join(f"file '{sp.name}'" for sp in seg_paths) + "\n",
+                encoding="utf-8",
+            )
+            stitch_cmd = [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ]
+            proc = subprocess.run(stitch_cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"ffmpeg concat stitch failed (exit {proc.returncode}): {proc.stderr}")
+
+
 def export_playtime_video(
     video_path: str | Path,
     output_mp4: str | Path,
@@ -640,51 +789,24 @@ def export_playtime_video(
     if not intervals:
         raise ValueError("No non-empty playtime intervals remain after clamping.")
 
-    filter_lines: list[str] = []
-    concat_inputs: list[str] = []
-    for idx, (a, b) in enumerate(intervals):
-        filter_lines.append(f"[0:v]trim=start={a:.4f}:end={b:.4f},setpts=PTS-STARTPTS[v{idx}];")
-        if meta.has_audio:
-            filter_lines.append(f"[0:a]atrim=start={a:.4f}:end={b:.4f},asetpts=PTS-STARTPTS[a{idx}];")
-            concat_inputs.append(f"[v{idx}][a{idx}]")
-        else:
-            concat_inputs.append(f"[v{idx}]")
-
-    n_seg = len(intervals)
-    if meta.has_audio:
-        filter_lines.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=1[outv][outa]")
-    else:
-        filter_lines.append(f"{''.join(concat_inputs)}concat=n={n_seg}:v=1:a=0[outv]")
-
     enc_args = _select_video_encoder_args(video_encoder)
     enc_name = enc_args[1] if len(enc_args) > 1 else video_encoder
     total_out_s = sum(b - a for a, b in intervals)
     if verbose:
         print(
-            f"[TrimIdle] Exporting {n_seg} active segments ({_fmt_duration(total_out_s)}) "
+            f"[TrimIdle] Exporting {len(intervals)} active segments ({_fmt_duration(total_out_s)}) "
             f"with {enc_name} -> {out_path}",
             flush=True,
         )
 
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(vpath),
-        "-filter_complex",
-        "\n".join(filter_lines),
-        "-map",
-        "[outv]",
-    ]
-    if meta.has_audio:
-        cmd.extend(["-map", "[outa]", "-c:a", "aac", "-b:a", "192k"])
-    cmd.extend(enc_args)
-    cmd.extend(["-movflags", "+faststart", str(out_path)])
-
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg trim-idle failed (exit {proc.returncode}): {proc.stderr}")
-
+    _export_segments_and_concat(
+        vpath=vpath,
+        out_path=out_path,
+        intervals=intervals,
+        has_audio=meta.has_audio,
+        enc_args=enc_args,
+        audio_bitrate="192k",
+        log_prefix="[TrimIdle]",
+        verbose=verbose,
+    )
     return out_path

@@ -32,6 +32,16 @@ def _extract_rotation(video_stream: dict) -> int:
     return 0
 
 
+def _parse_optional_int(val: object) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        parsed = int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def probe_video(video_path: str | Path) -> VideoMetadata:
     """Inspect video metadata with ffprobe and compute upright display dimensions."""
     path = Path(video_path)
@@ -52,7 +62,11 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
     info = json.loads(proc.stdout)
 
     streams = info.get("streams", [])
-    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    video_streams = [s for s in streams if s.get("codec_type") == "video"]
+    v_stream = next(
+        (s for s in video_streams if not s.get("disposition", {}).get("attached_pic")),
+        video_streams[0] if video_streams else None,
+    )
     if v_stream is None:
         raise ValueError(f"No video stream found in {path}")
     a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
@@ -77,6 +91,15 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
     nb_frames_raw = v_stream.get("nb_frames")
     nb_frames = int(nb_frames_raw) if nb_frames_raw else int(round(duration_s * fps))
 
+    audio_bit_rate = _parse_optional_int(a_stream.get("bit_rate")) if a_stream else None
+    video_bit_rate = _parse_optional_int(v_stream.get("bit_rate"))
+    if video_bit_rate is None:
+        fmt_bit_rate = _parse_optional_int(info.get("format", {}).get("bit_rate"))
+        if fmt_bit_rate is not None:
+            est = fmt_bit_rate - (audio_bit_rate or 0)
+            if est > 0:
+                video_bit_rate = est
+
     return VideoMetadata(
         path=str(path),
         width=width,
@@ -89,6 +112,10 @@ def probe_video(video_path: str | Path) -> VideoMetadata:
         nb_frames=nb_frames,
         has_audio=a_stream is not None,
         audio_sample_rate=int(a_stream["sample_rate"]) if a_stream and "sample_rate" in a_stream else None,
+        video_bit_rate=video_bit_rate,
+        audio_bit_rate=audio_bit_rate,
+        video_codec=v_stream.get("codec_name"),
+        pix_fmt=v_stream.get("pix_fmt"),
     )
 
 

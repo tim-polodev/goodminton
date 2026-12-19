@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -21,10 +22,42 @@ from goodminton.physics.shuttle_3d import reconstruct_shuttle_3d_track
 from goodminton.shuttle.postprocess import clean_shuttle_track
 from goodminton.video.reader import extract_clip, extract_median_frame, probe_video
 from goodminton.viz.heatmap import render_player_heatmap
+from goodminton.viz.highlights import export_highlight_video, highlight_filename
 from goodminton.viz.renderer import export_playtime_video, render_annotated_video
 from goodminton.web.app import create_calibration_app
 
 app = typer.Typer(help="Goodminton — AI badminton match video analyzer.")
+
+_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi"}
+
+
+def _resolve_video_inputs(inputs: list[Path]) -> list[Path]:
+    """Expand file/directory inputs into an ordered list of video paths."""
+    resolved: list[Path] = []
+    for item in inputs:
+        if not item.exists():
+            raise typer.BadParameter(f"Video path not found: {item}")
+        if item.is_dir():
+            for child in sorted(item.iterdir()):
+                if not child.is_file():
+                    continue
+                if child.name.startswith(".") or child.name.startswith("._"):
+                    continue
+                if child.suffix.lower() not in _VIDEO_EXTS:
+                    continue
+                if (
+                    child.stem.endswith("_annotated")
+                    or child.stem.endswith("_playtime")
+                    or child.stem.endswith("_highlight")
+                ):
+                    continue
+                resolved.append(child)
+        else:
+            resolved.append(item)
+
+    if not resolved:
+        raise typer.BadParameter("No video files found in the provided input path(s).")
+    return resolved
 
 
 @app.command()
@@ -84,8 +117,16 @@ def calibrate_ui(
 
 @app.command()
 def analyze(
-    video: Path = typer.Argument(..., help="Input video path."),
-    calibration: Optional[Path] = typer.Option(None, "--calibration", "-c", help="Existing calibration.json path."),
+    videos: list[Path] = typer.Argument(
+        ...,
+        help="One or more input video paths, or a directory containing videos.",
+    ),
+    calibration: Optional[Path] = typer.Option(
+        None,
+        "--calibration",
+        "-c",
+        help="Existing calibration.json path (or directory of <stem>.json calibrations for multi-video).",
+    ),
     output_dir: Path = typer.Option(Path("outputs"), "--output-dir", "-o", help="Directory for outputs."),
     start: float = typer.Option(0.0, "--start", help="Optional start offset (s)."),
     duration: Optional[float] = typer.Option(None, "--duration", help="Optional duration (s)."),
@@ -152,8 +193,50 @@ def analyze(
         "--export-playtime",
         help="Also export a trimmed MP4 (<stem>_playtime.mp4) with idle time removed.",
     ),
+    highlights: Optional[bool] = typer.Option(
+        None,
+        "--highlights/--no-highlights",
+        help="Generate non-idle highlight videos in highlights/ (default: enabled automatically when processing multiple videos).",
+    ),
+    highlights_dir: Optional[Path] = typer.Option(
+        None,
+        "--highlights-dir",
+        help="Optional custom output directory for highlight videos (default: <output_dir>/highlights).",
+    ),
+    game_label: Optional[str] = typer.Option(
+        None,
+        "--game-label",
+        help="Optional game label badge for single-video highlight export (multi-video auto-labels Game 1, Game 2, ...).",
+    ),
+    highlight_score: bool = typer.Option(
+        False,
+        "--highlight-score/--no-highlight-score",
+        help="Show score HUD on highlight videos (disabled by default).",
+    ),
+    highlight_minimap: bool = typer.Option(
+        False,
+        "--highlight-minimap/--no-highlight-minimap",
+        help="Show 2D minimap on highlight videos (disabled by default).",
+    ),
+    highlight_overlays: bool = typer.Option(
+        False,
+        "--highlight-overlays/--no-highlight-overlays",
+        help="Show court lines, player boxes, shuttle trail, and playtime HUD on highlight videos (disabled by default).",
+    ),
+    highlight_pad_s: float = typer.Option(
+        0.0,
+        "--highlight-pad-s",
+        min=0.0,
+        max=3.0,
+        help="Optional padding (s) before/after each active segment in highlight videos.",
+    ),
 ) -> None:
-    """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring)."""
+    """Run full badminton analysis (players, shuttle speed, and optional rallies/scoring/highlights)."""
+    video_list = _resolve_video_inputs(videos)
+    is_multi = len(video_list) > 1
+    eff_highlights = is_multi if highlights is None else bool(highlights)
+    eff_scoring = bool(enable_scoring or (eff_highlights and highlight_score))
+
     player_names = {
         slot: val.strip()
         for slot, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2))
@@ -171,48 +254,172 @@ def analyze(
         generate_heatmap=heatmap,
         enable_pose=pose,
         show_minimap_shuttle=minimap_shuttle,
-        enable_scoring=enable_scoring,
+        enable_scoring=eff_scoring,
         enable_playtime=playtime,
         playtime_heatmap_only=playtime_heatmap,
         player_names=player_names,
     )
-    analysis = run_analysis(
-        video_path=video,
-        calibration_path=calibration,
-        output_dir=output_dir,
-        config=cfg,
-        start_s=start,
-        duration_s=duration,
-        render_video=render_video,
-    )
-    if export_playtime and analysis.playtime_segments:
-        pt_mp4 = output_dir / f"{video.stem}_playtime.mp4"
-        export_playtime_video(
-            video,
-            pt_mp4,
-            analysis.playtime_segments,
-            video_encoder=encoder,
-        )
-        typer.echo(f"Saved play-only video -> {pt_mp4}")
 
-    pt_msg = (
-        f"playtime={analysis.total_playtime_s:.1f}s ({100.0 * analysis.playtime_ratio:.1f}%), "
-        f"playtime_rallies={len(analysis.playtime_segments)}"
-        if analysis.playtime_segments
-        else "playtime=none"
-    )
-    if enable_scoring:
-        typer.echo(
-            f"Analysis complete: rallies={analysis.rally_count}, "
-            f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
-            f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, {pt_msg}, "
-            f"outputs={output_dir}"
+    if not is_multi:
+        video = video_list[0]
+        cal_for_video = (
+            (calibration / f"{video.stem}.json")
+            if (calibration is not None and calibration.is_dir())
+            else calibration
         )
-    else:
-        typer.echo(
-            f"Analysis complete: frames={len(analysis.frame_players)}, "
-            f"{pt_msg}, players={cfg.player_names}, outputs={output_dir}"
+        if calibration is not None and calibration.is_dir() and cal_for_video is not None and not cal_for_video.is_file():
+            cal_for_video = None
+
+        analysis = run_analysis(
+            video_path=video,
+            calibration_path=cal_for_video,
+            output_dir=output_dir,
+            config=cfg,
+            start_s=start,
+            duration_s=duration,
+            render_video=render_video,
         )
+        if export_playtime and analysis.playtime_segments:
+            pt_mp4 = output_dir / f"{video.stem}_playtime.mp4"
+            export_playtime_video(
+                video,
+                pt_mp4,
+                analysis.playtime_segments,
+                video_encoder=encoder,
+            )
+            typer.echo(f"Saved play-only video -> {pt_mp4}")
+
+        if eff_highlights:
+            if analysis.playtime_segments:
+                hl_dir = highlights_dir or (output_dir / "highlights")
+                hl_mp4 = hl_dir / highlight_filename(video.stem)
+                export_highlight_video(
+                    video,
+                    hl_mp4,
+                    analysis,
+                    game_label=game_label,
+                    show_score_hud=highlight_score,
+                    show_minimap=highlight_minimap,
+                    show_overlays=highlight_overlays,
+                    show_minimap_shuttle=minimap_shuttle,
+                    player_names=player_names,
+                    court_overlay_alpha=court_alpha,
+                    pad_s=highlight_pad_s,
+                    match_source_quality=True,
+                    video_encoder=encoder,
+                )
+                typer.echo(f"Saved highlight video -> {hl_mp4}")
+            else:
+                typer.echo(
+                    f"Warning: no active playtime segments detected for {video.name}; skipping highlight.",
+                    err=True,
+                )
+
+        pt_msg = (
+            f"playtime={analysis.total_playtime_s:.1f}s ({100.0 * analysis.playtime_ratio:.1f}%), "
+            f"playtime_rallies={len(analysis.playtime_segments)}"
+            if analysis.playtime_segments
+            else "playtime=none"
+        )
+        if eff_scoring:
+            typer.echo(
+                f"Analysis complete: rallies={analysis.rally_count}, "
+                f"score=Near {analysis.final_score_near}-{analysis.final_score_far} Far, "
+                f"peak_speed={analysis.peak_shuttle_speed_kmh} km/h, {pt_msg}, "
+                f"outputs={output_dir}"
+            )
+        else:
+            typer.echo(
+                f"Analysis complete: frames={len(analysis.frame_players)}, "
+                f"{pt_msg}, players={cfg.player_names}, outputs={output_dir}"
+            )
+        return
+
+    # Multi-video batch mode: write per-game analytics into analytics/ and highlights into highlights/
+    analytics_dir = output_dir / "analytics"
+    analytics_dir.mkdir(parents=True, exist_ok=True)
+    hl_dir = highlights_dir or (output_dir / "highlights")
+    if eff_highlights:
+        hl_dir.mkdir(parents=True, exist_ok=True)
+
+    artifact_map = {
+        "annotated.mp4": "{stem}_annotated.mp4",
+        "heatmap.png": "{stem}_heatmap.png",
+        "match_analysis.json": "{stem}_match_analysis.json",
+        "playtime.csv": "{stem}_playtime.csv",
+        "rallies.csv": "{stem}_rallies.csv",
+        "shots.csv": "{stem}_shots.csv",
+        "calibration.json": "{stem}_calibration.json",
+    }
+
+    exported_highlights: list[Path] = []
+    for game_idx, vpath in enumerate(video_list, start=1):
+        typer.echo(f"\n=== [Game {game_idx}/{len(video_list)}] {vpath.name} ===")
+        cal_for_video: Optional[Path] = None
+        if calibration is not None:
+            if calibration.is_dir():
+                cand = calibration / f"{vpath.stem}.json"
+                cal_for_video = cand if cand.is_file() else None
+            else:
+                cal_for_video = calibration
+
+        staging_dir = analytics_dir / f".tmp_{game_idx}_{vpath.stem}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            analysis = run_analysis(
+                video_path=vpath,
+                calibration_path=cal_for_video,
+                output_dir=staging_dir,
+                config=cfg,
+                start_s=start,
+                duration_s=duration,
+                render_video=render_video,
+            )
+            for src_name, dst_tmpl in artifact_map.items():
+                sp = staging_dir / src_name
+                if sp.is_file():
+                    shutil.copy2(sp, analytics_dir / dst_tmpl.format(stem=vpath.stem))
+
+            if export_playtime and analysis.playtime_segments:
+                pt_mp4 = analytics_dir / f"{vpath.stem}_playtime.mp4"
+                export_playtime_video(
+                    vpath,
+                    pt_mp4,
+                    analysis.playtime_segments,
+                    video_encoder=encoder,
+                )
+                typer.echo(f"Saved play-only video -> {pt_mp4}")
+
+            if eff_highlights:
+                if analysis.playtime_segments:
+                    hl_mp4 = hl_dir / highlight_filename(vpath.stem, game_number=game_idx)
+                    export_highlight_video(
+                        vpath,
+                        hl_mp4,
+                        analysis,
+                        game_label=f"Game {game_idx}",
+                        show_score_hud=highlight_score,
+                        show_minimap=highlight_minimap,
+                        show_overlays=highlight_overlays,
+                        show_minimap_shuttle=minimap_shuttle,
+                        player_names=player_names,
+                        court_overlay_alpha=court_alpha,
+                        pad_s=highlight_pad_s,
+                        match_source_quality=True,
+                        video_encoder=encoder,
+                    )
+                    exported_highlights.append(hl_mp4)
+                    typer.echo(f"Saved Game {game_idx} highlight -> {hl_mp4}")
+                else:
+                    typer.echo(
+                        f"Warning: no active playtime segments detected for {vpath.name}; skipping Game {game_idx} highlight.",
+                        err=True,
+                    )
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    hl_summary = f", highlights={hl_dir} ({len(exported_highlights)} file(s))" if eff_highlights else ""
+    typer.echo(f"\nBatch complete: {len(video_list)} games -> analytics={analytics_dir}{hl_summary}")
 
 
 @app.command("render")
@@ -476,6 +683,8 @@ def trim_idle_cmd(
 
     if not analysis.playtime_segments:
         typer.echo("No active playtime segments detected; nothing to export.", err=True)
+        if allow_empty:
+            return
         raise typer.Exit(code=1)
 
     out_mp4 = output or (analysis_json.parent / f"{video.stem}_playtime.mp4")
@@ -494,6 +703,124 @@ def trim_idle_cmd(
         f"{analysis.total_playtime_s:.1f}s / {orig_s:.1f}s "
         f"(saved {saved_pct:.1f}% idle time) -> {out_path}"
     )
+
+
+@app.command("highlight")
+def highlight_cmd(
+    video: Path = typer.Argument(..., help="Input video path."),
+    analysis_json: Path = typer.Argument(..., help="Existing match_analysis.json path."),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output highlight MP4 path (default: <json_dir>/<video_stem>_highlight.mp4).",
+    ),
+    game_label: Optional[str] = typer.Option(
+        None,
+        "--game-label",
+        help="Optional game label badge shown on top-left (e.g. 'Game 1').",
+    ),
+    show_score_hud: bool = typer.Option(
+        False,
+        "--show-score-hud/--hide-score-hud",
+        help="Show top score HUD banner during highlight rendering (disabled by default).",
+    ),
+    show_minimap: bool = typer.Option(
+        False,
+        "--show-minimap/--hide-minimap",
+        help="Show 2D court minimap during highlight rendering (disabled by default).",
+    ),
+    show_overlays: bool = typer.Option(
+        False,
+        "--show-overlays/--hide-overlays",
+        help="Show court wireframe, player boxes, shuttle trail, and playtime HUD (disabled by default).",
+    ),
+    minimap_shuttle: bool = typer.Option(
+        False,
+        "--minimap-shuttle/--no-minimap-shuttle",
+        help="Draw experimental 3D shuttlecock position on the 2D minimap (when --show-minimap is enabled).",
+    ),
+    court_alpha: float = typer.Option(
+        0.18,
+        "--court-alpha",
+        min=0.0,
+        max=1.0,
+        help="Opacity of court and net overlay lines (when --show-overlays is enabled).",
+    ),
+    pad_s: float = typer.Option(
+        0.0,
+        "--pad-s",
+        min=0.0,
+        max=3.0,
+        help="Optional padding (s) before/after each active segment.",
+    ),
+    match_source_quality: bool = typer.Option(
+        True,
+        "--match-source-quality/--standard-quality",
+        help="Match source video/audio bitrate and quality (default: enabled).",
+    ),
+    encoder: Literal["auto", "videotoolbox", "nvenc", "libx264"] = typer.Option("auto", "--encoder"),
+    recompute_playtime: bool = typer.Option(
+        False,
+        "--recompute-playtime",
+        help="Recompute active playtime segments even if already present in JSON.",
+    ),
+    update_json: bool = typer.Option(
+        True,
+        "--update-json/--no-update-json",
+        help="Persist recomputed playtime segments or player names back to match_analysis.json.",
+    ),
+    allow_empty: bool = typer.Option(
+        False,
+        "--allow-empty",
+        help="Exit 0 with a warning instead of failing if no active playtime segments are found.",
+    ),
+    near1: Optional[str] = typer.Option(None, "--near1", help="Override Near-1 display name."),
+    near2: Optional[str] = typer.Option(None, "--near2", help="Override Near-2 display name."),
+    far1: Optional[str] = typer.Option(None, "--far1", help="Override Far-1 display name."),
+    far2: Optional[str] = typer.Option(None, "--far2", help="Override Far-2 display name."),
+) -> None:
+    """Export a source-quality non-idle highlight MP4 with optional Game label and annotations."""
+    analysis = MatchAnalysis.model_validate_json(analysis_json.read_text(encoding="utf-8"))
+    names = dict(analysis.player_names)
+    for key, val in (("Near-1", near1), ("Near-2", near2), ("Far-1", far1), ("Far-2", far2)):
+        if val is not None:
+            names[key] = val
+
+    changed = False
+    if recompute_playtime or not analysis.playtime_segments:
+        recompute_playtime_for_analysis(analysis, video_path=video)
+        changed = True
+    if names != analysis.player_names:
+        analysis.player_names = names
+        changed = True
+    if update_json and changed:
+        analysis_json.write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+
+    if not analysis.playtime_segments:
+        typer.echo("No active playtime segments detected; nothing to export.", err=True)
+        if allow_empty:
+            return
+        raise typer.Exit(code=1)
+
+    out_mp4 = output or (analysis_json.parent / highlight_filename(video.stem))
+    out_path = export_highlight_video(
+        video,
+        out_mp4,
+        analysis,
+        game_label=game_label,
+        show_score_hud=show_score_hud,
+        show_minimap=show_minimap,
+        show_overlays=show_overlays,
+        show_minimap_shuttle=minimap_shuttle,
+        player_names=names,
+        court_overlay_alpha=court_alpha,
+        pad_s=pad_s,
+        match_source_quality=match_source_quality,
+        video_encoder=encoder,
+        verbose=True,
+    )
+    typer.echo(f"Saved highlight video -> {out_path}")
 
 
 @app.command("eval")
@@ -590,6 +917,38 @@ def colab_batch_cmd(
         "--export-playtime",
         help="Also export idle-trimmed <stem>_playtime.mp4 for each set.",
     ),
+    highlights: Optional[bool] = typer.Option(
+        None,
+        "--highlights/--no-highlights",
+        help="Generate non-idle game highlight MP4s in <drive_folder>/highlights/ (default: auto-enabled when multiple videos are present).",
+    ),
+    highlights_only: bool = typer.Option(
+        False,
+        "--highlights-only",
+        help="Only generate highlight videos from existing analytics/<stem>_match_analysis.json without running tracking.",
+    ),
+    highlight_score: bool = typer.Option(
+        False,
+        "--highlight-score/--no-highlight-score",
+        help="Show score HUD on highlight videos (disabled by default).",
+    ),
+    highlight_minimap: bool = typer.Option(
+        False,
+        "--highlight-minimap/--no-highlight-minimap",
+        help="Show 2D minimap on highlight videos (disabled by default).",
+    ),
+    highlight_overlays: bool = typer.Option(
+        False,
+        "--highlight-overlays/--no-highlight-overlays",
+        help="Show court lines, player boxes, shuttle trail, and playtime HUD on highlight videos (disabled by default).",
+    ),
+    highlight_pad_s: float = typer.Option(
+        0.0,
+        "--highlight-pad-s",
+        min=0.0,
+        max=3.0,
+        help="Optional padding (s) before/after each active segment in highlight videos.",
+    ),
     calibrations_dir: Optional[Path] = typer.Option(
         Path("outputs/calibrations"),
         "--calibrations-dir",
@@ -604,6 +963,11 @@ def colab_batch_cmd(
         False,
         "--keep-vm",
         help="Keep the Colab VM running after finishing instead of stopping it automatically.",
+    ),
+    reuse_session: bool = typer.Option(
+        False,
+        "--reuse-session",
+        help="Reuse an already-running Colab --session (skips VM provisioning and Drive mount if already mounted).",
     ),
     yes: bool = typer.Option(
         False,
@@ -631,9 +995,16 @@ def colab_batch_cmd(
         sample_fps=eff_sample_fps,
         court_alpha=court_alpha,
         export_playtime=export_playtime,
+        highlights=highlights,
+        highlights_only=highlights_only,
+        highlight_score=highlight_score,
+        highlight_minimap=highlight_minimap,
+        highlight_overlays=highlight_overlays,
+        highlight_pad_s=highlight_pad_s,
         calibrations_dir=calibrations_dir,
         overwrite=overwrite,
         keep_vm=keep_vm,
+        reuse_session=reuse_session,
         assume_yes=yes,
         list_vms_only=list_vms,
     )

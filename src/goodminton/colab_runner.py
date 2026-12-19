@@ -129,6 +129,8 @@ class VideoProbeInfo:
     nb_frames: int
     skip: bool = False
     skip_reason: str = ""
+    game_number: int = 0
+    highlight_only: bool = False
 
 
 @dataclass
@@ -287,10 +289,14 @@ def estimate_video_runtime_s(
     render_video: bool = True,
     sample_fps: float | None = 25.0,
     enable_pose: bool = True,
+    generate_highlights: bool = False,
 ) -> float:
     """Estimate analysis + render duration (seconds) for one video on `spec`."""
     fps = video.fps if video.fps > 0 else 30.0
     nb_frames = video.nb_frames if video.nb_frames > 0 else max(1, int(round(video.duration_s * fps)))
+    hl_s = (float(nb_frames) * 0.45 / max(1.0, spec.render_fps)) if (generate_highlights or video.highlight_only) else 0.0
+    if video.highlight_only:
+        return hl_s + 30.0
     eff_fps, use_sample_fps = resolve_effective_fps(fps, sample_fps)
     if use_sample_fps:
         eff_frames = max(1.0, video.duration_s * eff_fps)
@@ -300,7 +306,7 @@ def estimate_video_runtime_s(
     track_s = (eff_frames / max(0.5, spec.track_fps)) * pose_factor
     render_s = (float(nb_frames) / max(1.0, spec.render_fps)) if render_video else 0.0
     per_video_io_s = 45.0
-    return track_s + render_s + per_video_io_s
+    return track_s + render_s + hl_s + per_video_io_s
 
 
 def estimate_batch_cost(
@@ -311,6 +317,7 @@ def estimate_batch_cost(
     sample_fps: float | None = 25.0,
     enable_pose: bool = True,
     setup_overhead_s: float = 120.0,
+    generate_highlights: bool = False,
 ) -> BatchCostEstimate:
     """Estimate itemized and total runtime + Colab Compute Unit cost for a video batch."""
     if live_cu_per_hr is not None and live_cu_per_hr > 0:
@@ -332,6 +339,7 @@ def estimate_batch_cost(
             render_video=render_video,
             sample_fps=sample_fps,
             enable_pose=enable_pose,
+            generate_highlights=generate_highlights,
         )
         run_s += sec
         items.append(VideoCostItem(video=v, est_runtime_s=sec, est_cu=cu_hr * (sec / 3600.0)))
@@ -376,7 +384,7 @@ def format_cost_table(est: BatchCostEstimate, balance_cu: float | None = None) -
         res_fps = f"{v.width}x{v.height}@{v.fps:.0f}"
         size_mb = v.size_bytes / (1024.0 * 1024.0)
         size_str = f"{size_mb / 1024.0:.2f}GB" if size_mb >= 1024.0 else f"{size_mb:.0f}MB"
-        status = "SKIP" if v.skip else "RUN"
+        status = "SKIP" if v.skip else ("HL-ONLY" if v.highlight_only else "RUN")
         t_str = "-" if v.skip else _fmt_mmss(item.est_runtime_s)
         cu_str = "-" if v.skip else f"{item.est_cu:.2f}"
         lines.append(
@@ -436,6 +444,8 @@ def _build_probe_script(
     hint_name: str | None,
     render_video: bool,
     overwrite: bool,
+    highlights: bool | None = None,
+    highlights_only: bool = False,
 ) -> str:
     cfg = json.dumps(
         {
@@ -443,6 +453,8 @@ def _build_probe_script(
             "hint_name": hint_name,
             "render_video": render_video,
             "overwrite": overwrite,
+            "highlights": highlights,
+            "highlights_only": highlights_only,
             "video_exts": sorted(_VIDEO_EXTS),
         }
     )
@@ -562,8 +574,9 @@ if folder is None:
     print("GOODMINTON_PROBE_JSON:" + json.dumps(payload), flush=True)
 else:
     analytics_dir = folder / "analytics"
+    highlights_dir = folder / "highlights"
     exts = set(CFG["video_exts"])
-    videos = []
+    candidate_paths = []
     for p in sorted(folder.iterdir()):
         if not p.is_file():
             continue
@@ -571,16 +584,48 @@ else:
             continue
         if p.suffix.lower() not in exts:
             continue
-        if p.stem.endswith("_annotated") or p.stem.endswith("_playtime"):
+        if (
+            p.stem.endswith("_annotated")
+            or p.stem.endswith("_playtime")
+            or p.stem.endswith("_highlight")
+        ):
             continue
         sz = p.stat().st_size
         if sz < 5 * 1024 * 1024:
             continue
+        candidate_paths.append((p, sz))
+
+    only_hl_mode = bool(CFG.get("highlights_only"))
+    eff_highlights = True if only_hl_mode else ((len(candidate_paths) > 1) if CFG.get("highlights") is None else bool(CFG.get("highlights")))
+    videos = []
+    for game_num, (p, sz) in enumerate(candidate_paths, start=1):
         w, h, fps, dur, nb = _probe_video(p)
         has_hm = (analytics_dir / f"{{p.stem}}_heatmap.png").is_file()
         has_vid = (analytics_dir / f"{{p.stem}}_annotated.mp4").is_file()
         has_json = (analytics_dir / f"{{p.stem}}_match_analysis.json").is_file()
-        skip = (not CFG["overwrite"]) and has_hm and has_json and (has_vid or not CFG["render_video"])
+        hl_path = highlights_dir / f"game_{{game_num}}_{{p.stem}}_highlight.mp4"
+        if only_hl_mode:
+            if not has_json:
+                skip = True
+                highlight_only = False
+                skip_reason = "no analytics JSON"
+            elif (not CFG["overwrite"]) and hl_path.is_file():
+                skip = True
+                highlight_only = False
+                skip_reason = "already in highlights/"
+            else:
+                skip = False
+                highlight_only = True
+                skip_reason = ""
+        else:
+            analytics_done = has_hm and has_json and (has_vid or not CFG["render_video"])
+            highlight_done = (not eff_highlights) or hl_path.is_file()
+            skip = (not CFG["overwrite"]) and analytics_done and highlight_done
+            highlight_only = (not CFG["overwrite"]) and analytics_done and (not highlight_done)
+            if skip:
+                skip_reason = "already in analytics/ & highlights/" if eff_highlights else "already in analytics/"
+            else:
+                skip_reason = ""
         videos.append({{
             "name": p.name,
             "stem": p.stem,
@@ -592,7 +637,9 @@ else:
             "duration_s": dur,
             "nb_frames": nb,
             "skip": skip,
-            "skip_reason": "already in analytics/" if skip else "",
+            "skip_reason": skip_reason,
+            "game_number": game_num,
+            "highlight_only": highlight_only,
         }})
     payload = {{
         "found": True,
@@ -605,45 +652,44 @@ else:
 """
 
 
-def _build_setup_script(use_gpu: bool) -> str:
-    return f"""import importlib
-import shutil
-import site
-import subprocess
-import sys
-import zipfile
-from pathlib import Path
+def _build_setup_script(use_gpu: bool, lightweight: bool = False) -> str:
+    if lightweight:
+        deps_block = """_run([
+    sys.executable, "-m", "pip", "install", "-q", "--upgrade",
+    "typer>=0.12.0", "fastapi>=0.115.0", "uvicorn[standard]>=0.30.0",
+    "python-multipart>=0.0.9", "pydantic>=2.0.0", "pyyaml>=6.0.1",
+    "scipy>=1.13.0", "opencv-python-headless>=4.10.0",
+])
+"""
+        verify_block = """import goodminton
+import torch
+from goodminton.viz.renderer import _select_video_encoder_args
 
-SRC_ZIP = Path("/content/goodminton_src.zip")
-REPO_DIR = Path("/content/goodminton_repo")
-if REPO_DIR.exists():
-    shutil.rmtree(REPO_DIR)
-with zipfile.ZipFile(SRC_ZIP, "r") as zf:
-    zf.extractall(REPO_DIR)
-
-def _run(cmd, check=True):
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if check and proc.returncode != 0:
-        tail = "\\n".join(((proc.stdout or "") + "\\n" + (proc.stderr or "")).strip().splitlines()[-30:])
-        raise RuntimeError(f"Setup command failed ({{proc.returncode}}): {{' '.join(cmd)}}\\n{{tail}}")
-
-_run([
+cuda_ok = torch.cuda.is_available()
+gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "CPU"
+enc_args = _select_video_encoder_args("auto")
+print("=" * 60, flush=True)
+print(f"Goodminton       : {goodminton.__file__}", flush=True)
+print(f"PyTorch CUDA     : {cuda_ok} ({gpu_name}, torch {torch.__version__})", flush=True)
+print(f"Selected Encoder : {enc_args[1] if len(enc_args) > 1 else enc_args}", flush=True)
+print("=" * 60, flush=True)
+print("GOODMINTON_SETUP_OK", flush=True)
+"""
+    else:
+        ort_cmd = (
+            '_run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"], check=False)\n'
+            '_run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "onnxruntime-gpu>=1.19.0"])\n'
+            if use_gpu
+            else '_run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "onnxruntime>=1.19.0"])\n'
+        )
+        deps_block = f"""_run([
     sys.executable, "-m", "pip", "install", "-q", "--upgrade",
     "lap>=0.5.12", "typer>=0.12.0", "ultralytics>=8.3.0",
     "fastapi>=0.115.0", "uvicorn[standard]>=0.30.0", "python-multipart>=0.0.9",
     "pydantic>=2.0.0", "pyyaml>=6.0.1", "scipy>=1.13.0", "opencv-python-headless>=4.10.0",
 ])
-if {use_gpu!r}:
-    _run([sys.executable, "-m", "pip", "uninstall", "-y", "onnxruntime"], check=False)
-    _run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "onnxruntime-gpu>=1.19.0"])
-else:
-    _run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "onnxruntime>=1.19.0"])
-
-_run([sys.executable, "-m", "pip", "install", "--no-deps", "-e", str(REPO_DIR)])
-site.main()
-importlib.invalidate_caches()
-
-# Persist model weights in MyDrive/goodminton_cache/models (outside the video folder)
+{ort_cmd}"""
+        verify_block = """# Persist model weights in MyDrive/goodminton_cache/models (outside the video folder)
 drive_cache = Path("/content/drive/MyDrive/goodminton_cache/models")
 drive_cache.mkdir(parents=True, exist_ok=True)
 local_parent = Path.home() / ".cache" / "goodminton"
@@ -679,13 +725,40 @@ cuda_ok = torch.cuda.is_available()
 gpu_name = torch.cuda.get_device_name(0) if cuda_ok else "CPU"
 enc_args = _select_video_encoder_args("auto")
 print("=" * 60, flush=True)
-print(f"Goodminton       : {{goodminton.__file__}}", flush=True)
-print(f"PyTorch CUDA     : {{cuda_ok}} ({{gpu_name}}, torch {{torch.__version__}})", flush=True)
-print(f"ONNX Providers   : {{ort.get_available_providers()}}", flush=True)
-print(f"Selected Encoder : {{enc_args[1] if len(enc_args) > 1 else enc_args}}", flush=True)
+print(f"Goodminton       : {goodminton.__file__}", flush=True)
+print(f"PyTorch CUDA     : {cuda_ok} ({gpu_name}, torch {torch.__version__})", flush=True)
+print(f"ONNX Providers   : {ort.get_available_providers()}", flush=True)
+print(f"Selected Encoder : {enc_args[1] if len(enc_args) > 1 else enc_args}", flush=True)
 print("=" * 60, flush=True)
 print("GOODMINTON_SETUP_OK", flush=True)
 """
+
+    return f"""import importlib
+import shutil
+import site
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+SRC_ZIP = Path("/content/goodminton_src.zip")
+REPO_DIR = Path("/content/goodminton_repo")
+if REPO_DIR.exists():
+    shutil.rmtree(REPO_DIR)
+with zipfile.ZipFile(SRC_ZIP, "r") as zf:
+    zf.extractall(REPO_DIR)
+
+def _run(cmd, check=True):
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        tail = "\\n".join(((proc.stdout or "") + "\\n" + (proc.stderr or "")).strip().splitlines()[-30:])
+        raise RuntimeError(f"Setup command failed ({{proc.returncode}}): {{' '.join(cmd)}}\\n{{tail}}")
+
+{deps_block}_run([sys.executable, "-m", "pip", "install", "--no-deps", "-e", str(REPO_DIR)])
+site.main()
+importlib.invalidate_caches()
+
+{verify_block}"""
 
 
 def _build_batch_analyze_script(
@@ -699,6 +772,13 @@ def _build_batch_analyze_script(
     court_alpha: float,
     export_playtime: bool,
     has_local_cals_zip: bool,
+    generate_highlights: bool = False,
+    highlight_score: bool = False,
+    highlight_minimap: bool = False,
+    highlight_overlays: bool = False,
+    highlight_pad_s: float = 0.0,
+    video_game_numbers: dict[str, int] | None = None,
+    highlight_only_videos: list[str] | None = None,
 ) -> str:
     cfg = json.dumps(
         {
@@ -712,6 +792,13 @@ def _build_batch_analyze_script(
             "court_alpha": court_alpha,
             "export_playtime": export_playtime,
             "has_local_cals_zip": has_local_cals_zip,
+            "generate_highlights": generate_highlights,
+            "highlight_score": highlight_score,
+            "highlight_minimap": highlight_minimap,
+            "highlight_overlays": highlight_overlays,
+            "highlight_pad_s": highlight_pad_s,
+            "video_game_numbers": video_game_numbers or {},
+            "highlight_only_videos": highlight_only_videos or [],
         }
     )
     return f"""import json
@@ -727,6 +814,11 @@ CFG = json.loads({cfg!r})
 FOLDER = Path(CFG["folder_path"])
 ANALYTICS_DIR = FOLDER / "analytics"
 ANALYTICS_DIR.mkdir(parents=True, exist_ok=True)
+HIGHLIGHTS_DIR = FOLDER / "highlights"
+if CFG.get("generate_highlights"):
+    HIGHLIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+HIGHLIGHT_ONLY = set(CFG.get("highlight_only_videos") or [])
+GAME_NUMBERS = CFG.get("video_game_numbers") or {{}}
 WORK_DIR = Path("/content/work")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 LOCAL_CAL_DIR = WORK_DIR / "local_calibrations"
@@ -771,20 +863,66 @@ def _stream_cmd(cmd: list[str], cwd: Path) -> int:
     return proc.wait()
 
 
+def _export_highlight_for_video(local_v: Path, json_path: Path, local_out: Path, stem: str, game_num: int) -> str | None:
+    local_json = local_out / f"{{stem}}_match_analysis.json"
+    if json_path != local_json:
+        shutil.copy2(json_path, local_json)
+    hl_name = f"game_{{game_num}}_{{stem}}_highlight.mp4"
+    hl_local = local_out / hl_name
+    hl_cmd = [
+        sys.executable, "-m", "goodminton.cli",
+        "highlight", str(local_v), str(local_json),
+        "--output", str(hl_local),
+        "--game-label", f"Game {{game_num}}",
+        "--court-alpha", str(CFG["court_alpha"]),
+        "--pad-s", str(CFG.get("highlight_pad_s", 0.0)),
+        "--match-source-quality",
+        "--no-update-json",
+        "--allow-empty",
+    ]
+    if CFG.get("highlight_score"):
+        hl_cmd.append("--show-score-hud")
+    if CFG.get("highlight_minimap"):
+        hl_cmd.append("--show-minimap")
+    if CFG.get("highlight_overlays"):
+        hl_cmd.append("--show-overlays")
+    rc_hl = _stream_cmd(hl_cmd, cwd=WORK_DIR)
+    if rc_hl != 0:
+        raise RuntimeError(f"goodminton highlight failed for {{local_v.name}} (exit {{rc_hl}})")
+    if not hl_local.is_file():
+        print(f"Skipping Game {{game_num}} highlight ({{stem}}): no active playtime segments.", flush=True)
+        return None
+    shutil.copy2(hl_local, HIGHLIGHTS_DIR / hl_name)
+    return hl_name
+
+
 results = []
 total_n = len(CFG["video_names"])
 for idx, vname in enumerate(CFG["video_names"], start=1):
     src_v = FOLDER / vname
     stem = src_v.stem
+    game_num = int(GAME_NUMBERS.get(vname, idx))
     local_v = WORK_DIR / vname
     local_out = WORK_DIR / f"{{stem}}_out"
     t0 = time.perf_counter()
     print("\\n" + "=" * 72, flush=True)
-    print(f"[{{idx}}/{{total_n}}] Processing {{vname}}", flush=True)
+    print(f"[{{idx}}/{{total_n}}] Processing {{vname}} (Game {{game_num}})", flush=True)
     print("=" * 72, flush=True)
     try:
         shutil.copy2(src_v, local_v)
         local_out.mkdir(parents=True, exist_ok=True)
+        copied = []
+        hl_file = None
+
+        if vname in HIGHLIGHT_ONLY:
+            json_src = ANALYTICS_DIR / f"{{stem}}_match_analysis.json"
+            if not json_src.is_file():
+                raise RuntimeError(f"Expected existing analysis JSON for highlight-only video: {{json_src}}")
+            hl_file = _export_highlight_for_video(local_v, json_src, local_out, stem, game_num)
+            elapsed = time.perf_counter() - t0
+            print(f"Saved highlight to {{HIGHLIGHTS_DIR}}: {{hl_file}} ({{elapsed:.1f}}s)", flush=True)
+            results.append({{"video": vname, "status": "ok", "elapsed_s": round(elapsed, 1), "files": [], "highlight_file": hl_file}})
+            continue
 
         cal_path = _find_calibration(stem)
         auto_cal_out = local_out / f"{{stem}}_calibration.json"
@@ -826,13 +964,14 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
             cmd.extend(["--sample-fps", "0"])
         if CFG.get("export_playtime"):
             cmd.append("--export-playtime")
+        if CFG.get("generate_highlights") and CFG.get("highlight_score"):
+            cmd.append("--enable-scoring")
 
         rc = _stream_cmd(cmd, cwd=WORK_DIR)
         if rc != 0:
             raise RuntimeError(f"goodminton analyze failed for {{vname}} (exit {{rc}})")
 
         # Copy artifacts into <drive_folder>/analytics/<stem>_*
-        copied = []
         mapping = {{
             "annotated.mp4": f"{{stem}}_annotated.mp4",
             "heatmap.png": f"{{stem}}_heatmap.png",
@@ -851,6 +990,11 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
                 shutil.copy2(sp, dp)
                 copied.append(dst_name)
 
+        if CFG.get("generate_highlights"):
+            hl_file = _export_highlight_for_video(
+                local_v, local_out / "match_analysis.json", local_out, stem, game_num
+            )
+
         # Persist downloaded YOLO .pt files into Drive cache
         for pt in WORK_DIR.glob("*.pt"):
             dst_pt = DRIVE_CACHE / pt.name
@@ -859,7 +1003,15 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
 
         elapsed = time.perf_counter() - t0
         print(f"Saved to {{ANALYTICS_DIR}}: {{', '.join(copied)}} ({{elapsed:.1f}}s)", flush=True)
-        results.append({{"video": vname, "status": "ok", "elapsed_s": round(elapsed, 1), "files": copied}})
+        if hl_file:
+            print(f"Saved highlight to {{HIGHLIGHTS_DIR / hl_file}}", flush=True)
+        results.append({{
+            "video": vname,
+            "status": "ok",
+            "elapsed_s": round(elapsed, 1),
+            "files": copied,
+            "highlight_file": hl_file,
+        }})
     except Exception as exc:
         elapsed = time.perf_counter() - t0
         print(f"ERROR processing {{vname}}: {{exc}}", flush=True)
@@ -868,7 +1020,10 @@ for idx, vname in enumerate(CFG["video_names"], start=1):
         local_v.unlink(missing_ok=True)
         shutil.rmtree(local_out, ignore_errors=True)
 
-print("GOODMINTON_BATCH_SUMMARY:" + json.dumps({{"analytics_dir": str(ANALYTICS_DIR), "results": results}}), flush=True)
+summary_payload = {{"analytics_dir": str(ANALYTICS_DIR), "results": results}}
+if CFG.get("generate_highlights"):
+    summary_payload["highlights_dir"] = str(HIGHLIGHTS_DIR)
+print("GOODMINTON_BATCH_SUMMARY:" + json.dumps(summary_payload), flush=True)
 """
 
 
@@ -878,6 +1033,8 @@ def _run_remote_script(
     session: str,
     script_source: str,
     stream: bool = True,
+    max_retries: int = 4,
+    retry_delay_s: float = 3.0,
 ) -> tuple[int, str]:
     """Write `script_source` to a temporary .py file and execute it on the Colab session."""
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
@@ -885,22 +1042,57 @@ def _run_remote_script(
         script_path = Path(tf.name)
 
     cmd = [colab_bin, "--auth", auth, "exec", "-s", session, "--timeout", "0", "-f", str(script_path)]
-    lines: list[str] = []
     try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            lines.append(line)
-            if stream:
-                typer.echo(line, nl=False)
-        rc = proc.wait()
-        return rc, "".join(lines)
+        rc = 1
+        combined = ""
+        for attempt in range(1, max(1, max_retries) + 1):
+            lines: list[str] = []
+            conn_lost = False
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.append(line)
+                if stream:
+                    typer.echo(line, nl=False)
+                if "RuntimeError: Connection was lost." in line:
+                    # colab-cli leaks a non-daemon websocket thread on startup disconnect,
+                    # keeping stdout open indefinitely until the child process is terminated.
+                    conn_lost = True
+                    break
+
+            if conn_lost:
+                if hasattr(proc.stdout, "close"):
+                    proc.stdout.close()
+                if hasattr(proc, "terminate"):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        if hasattr(proc, "kill"):
+                            proc.kill()
+                        proc.wait()
+                else:
+                    proc.wait()
+                rc = proc.returncode if getattr(proc, "returncode", None) not in (None, 0) else 1
+            else:
+                rc = proc.wait()
+
+            combined = "".join(lines)
+            if (conn_lost or (rc != 0 and "Connection was lost" in combined)) and attempt < max_retries:
+                typer.echo(
+                    f"[colab] Transient connection loss during remote exec; retrying ({attempt}/{max_retries - 1})...",
+                    err=True,
+                )
+                time.sleep(retry_delay_s)
+                continue
+            return rc, combined
+        return rc, combined
     finally:
         script_path.unlink(missing_ok=True)
 
@@ -972,9 +1164,16 @@ def run_colab_batch(
     sample_fps: float | None = 25.0,
     court_alpha: float = 0.18,
     export_playtime: bool = False,
+    highlights: bool | None = None,
+    highlights_only: bool = False,
+    highlight_score: bool = False,
+    highlight_minimap: bool = False,
+    highlight_overlays: bool = False,
+    highlight_pad_s: float = 0.0,
     calibrations_dir: Path | None = Path("outputs/calibrations"),
     overwrite: bool = False,
     keep_vm: bool = False,
+    reuse_session: bool = False,
     assume_yes: bool = False,
     list_vms_only: bool = False,
     repo_root: Path | None = None,
@@ -991,6 +1190,8 @@ def run_colab_batch(
 
     if not drive_folder:
         raise typer.BadParameter("DRIVE_FOLDER is required unless --list-vms is passed.")
+    if reuse_session and not session:
+        raise typer.BadParameter("--session is required when --reuse-session is set.")
 
     ask_text = prompt_fn or (lambda msg, default=None: typer.prompt(msg, default=default))
     ask_confirm = confirm_fn or (lambda msg, default=True: typer.confirm(msg, default=default))
@@ -1024,42 +1225,48 @@ def run_colab_batch(
     spec = get_vm_spec(chosen_gpu_name)
     session_name = session or f"goodminton-{int(time.time())}"
 
-    typer.echo(f"\n[1/5] Provisioning Colab VM ({spec.name}, session={session_name})...")
-    while True:
-        ok, msg = _provision_vm(colab_bin, auth, session_name, spec, high_mem=high_mem)
-        if ok:
-            break
-        typer.echo(f"Provisioning {spec.name} failed:\n{msg}", err=True)
-        if assume_yes:
-            raise RuntimeError(f"Failed to provision Colab {spec.name} VM.")
-        if not ask_confirm("Try another VM shape (e.g. T4)?", True):
-            raise typer.Exit(code=1)
-        alt_name = ask_text("Select fallback VM shape (T4 / L4 / G4 / A100 / H100 / CPU)", "T4")
-        spec = get_vm_spec(alt_name)
+    if reuse_session:
+        typer.echo(f"\n[1/5] Reusing existing Colab VM session ({session_name})...")
+    else:
+        typer.echo(f"\n[1/5] Provisioning Colab VM ({spec.name}, session={session_name})...")
+        while True:
+            ok, msg = _provision_vm(colab_bin, auth, session_name, spec, high_mem=high_mem)
+            if ok:
+                break
+            typer.echo(f"Provisioning {spec.name} failed:\n{msg}", err=True)
+            if assume_yes:
+                raise RuntimeError(f"Failed to provision Colab {spec.name} VM.")
+            if not ask_confirm("Try another VM shape (e.g. T4)?", True):
+                raise typer.Exit(code=1)
+            alt_name = ask_text("Select fallback VM shape (T4 / L4 / G4 / A100 / H100 / CPU)", "T4")
+            spec = get_vm_spec(alt_name)
 
     vm_active = True
     try:
-        typer.echo(
-            "\n[2/5] Mounting Google Drive on VM (approve the Google sign-in prompt in your browser if asked)..."
-        )
-        while True:
-            dm_proc = subprocess.run(
-                [colab_bin, "--auth", auth, "drivemount", "-s", session_name, "/content/drive"],
-                check=False,
-            )
-            if dm_proc.returncode == 0 and _check_drive_mounted(colab_bin, auth, session_name):
-                break
+        if reuse_session and _check_drive_mounted(colab_bin, auth, session_name):
+            typer.echo("\n[2/5] Google Drive already mounted at /content/drive.")
+        else:
             typer.echo(
-                "\nGoogle Drive mount failed (/content/drive/MyDrive is not mounted).\n"
-                "Make sure you selected the same Google account shown by `colab --auth="
-                f"{auth} whoami` in the browser and clicked Allow before pressing Enter.\n"
-                "(If `--auth adc` hits HTTP 401, use `--auth oauth2`, which is now the default.)",
-                err=True,
+                "\n[2/5] Mounting Google Drive on VM (approve the Google sign-in prompt in your browser if asked)..."
             )
-            if assume_yes:
-                raise RuntimeError("Google Drive mount failed.")
-            if not ask_confirm("Retry mounting Google Drive on this VM?", True):
-                raise typer.Exit(code=1)
+            while True:
+                dm_proc = subprocess.run(
+                    [colab_bin, "--auth", auth, "drivemount", "-s", session_name, "/content/drive"],
+                    check=False,
+                )
+                if dm_proc.returncode == 0 and _check_drive_mounted(colab_bin, auth, session_name):
+                    break
+                typer.echo(
+                    "\nGoogle Drive mount failed (/content/drive/MyDrive is not mounted).\n"
+                    "Make sure you selected the same Google account shown by `colab --auth="
+                    f"{auth} whoami` in the browser and clicked Allow before pressing Enter.\n"
+                    "(If `--auth adc` hits HTTP 401, use `--auth oauth2`, which is now the default.)",
+                    err=True,
+                )
+                if assume_yes:
+                    raise RuntimeError("Google Drive mount failed.")
+                if not ask_confirm("Retry mounting Google Drive on this VM?", True):
+                    raise typer.Exit(code=1)
 
         typer.echo("\n[3/5] Scanning Drive folder for videos & checking existing analytics...")
         probe_out = None
@@ -1070,7 +1277,14 @@ def run_colab_batch(
                 colab_bin,
                 auth,
                 session_name,
-                _build_probe_script(cur_explicit, cur_hint, render_video=render_video, overwrite=overwrite),
+                _build_probe_script(
+                    cur_explicit,
+                    cur_hint,
+                    render_video=render_video,
+                    overwrite=overwrite,
+                    highlights=highlights,
+                    highlights_only=highlights_only,
+                ),
                 stream=False,
             )
             probe_out = _extract_sentinel_json(raw_probe, "GOODMINTON_PROBE_JSON:")
@@ -1102,6 +1316,15 @@ def run_colab_batch(
             typer.echo("No video files (.mp4/.mov/.mkv/.avi >= 5 MB) found in this folder.")
             return {"resolved_path": resolved_folder, "videos": [], "ran": False}
 
+        eff_highlights = True if highlights_only else ((len(videos) > 1) if highlights is None else bool(highlights))
+        video_game_numbers = {
+            v.name: (v.game_number if v.game_number > 0 else idx)
+            for idx, v in enumerate(videos, start=1)
+        }
+        highlight_only_videos = [v.name for v in videos if not v.skip and v.highlight_only]
+        to_run_videos = [v.name for v in videos if not v.skip]
+        all_highlight_only = bool(to_run_videos) and all(v.highlight_only for v in videos if not v.skip)
+
         live_usage = fetch_colab_usage(colab_bin, auth=auth)
         live_rate = live_usage.rate_cu_per_hr if live_usage else None
         balance = live_usage.balance_cu if live_usage else (usage.balance_cu if usage else None)
@@ -1113,12 +1336,17 @@ def run_colab_batch(
             render_video=render_video,
             sample_fps=sample_fps,
             enable_pose=enable_pose,
+            setup_overhead_s=30.0 if all_highlight_only else 120.0,
+            generate_highlights=eff_highlights,
         )
         typer.echo("\n" + format_cost_table(est, balance_cu=balance))
 
-        to_run_videos = [v.name for v in videos if not v.skip]
         if not to_run_videos:
-            typer.echo("\nAll videos already have outputs in analytics/ (pass --overwrite to re-run).")
+            if highlights_only:
+                done_msg = "highlights/ (or missing analytics JSON)"
+            else:
+                done_msg = "analytics/ and highlights/" if eff_highlights else "analytics/"
+            typer.echo(f"\nAll videos already have outputs in {done_msg} (pass --overwrite to re-run).")
             return {"resolved_path": resolved_folder, "videos": videos, "ran": False}
 
         if not assume_yes and not ask_confirm("\nProceed with analysis on Colab VM?", True):
@@ -1147,7 +1375,7 @@ def run_colab_batch(
                 matching_cals = [
                     calibrations_dir / f"{v.stem}.json"
                     for v in videos
-                    if not v.skip and (calibrations_dir / f"{v.stem}.json").is_file()
+                    if not v.skip and not v.highlight_only and (calibrations_dir / f"{v.stem}.json").is_file()
                 ]
                 if matching_cals:
                     cals_zip = tmp_path / "local_calibrations.zip"
@@ -1167,17 +1395,24 @@ def run_colab_batch(
                         has_local_cals_zip = True
                         typer.echo(f"Uploaded {len(matching_cals)} local calibration file(s) from {calibrations_dir}.")
 
+        time.sleep(2.0)
         rc_setup, setup_out = _run_remote_script(
             colab_bin,
             auth,
             session_name,
-            _build_setup_script(use_gpu=(eff_device == "cuda")),
+            _build_setup_script(use_gpu=(eff_device == "cuda"), lightweight=all_highlight_only),
             stream=True,
         )
         if rc_setup != 0 or "GOODMINTON_SETUP_OK" not in setup_out:
             raise RuntimeError(f"Remote setup failed (exit code {rc_setup})")
 
-        typer.echo(f"\n[5/5] Running analysis on {len(to_run_videos)} video(s) -> {resolved_folder}/analytics/ ...")
+        if all_highlight_only:
+            typer.echo(
+                f"\n[5/5] Generating highlights for {len(to_run_videos)} video(s) from existing analytics -> {resolved_folder}/highlights/ ..."
+            )
+        else:
+            dest_msg = f"{resolved_folder}/analytics/ + highlights/" if eff_highlights else f"{resolved_folder}/analytics/"
+            typer.echo(f"\n[5/5] Running analysis on {len(to_run_videos)} video(s) -> {dest_msg} ...")
         rc_run, run_out = _run_remote_script(
             colab_bin,
             auth,
@@ -1193,6 +1428,13 @@ def run_colab_batch(
                 court_alpha=court_alpha,
                 export_playtime=export_playtime,
                 has_local_cals_zip=has_local_cals_zip,
+                generate_highlights=eff_highlights,
+                highlight_score=highlight_score,
+                highlight_minimap=highlight_minimap,
+                highlight_overlays=highlight_overlays,
+                highlight_pad_s=highlight_pad_s,
+                video_game_numbers=video_game_numbers,
+                highlight_only_videos=highlight_only_videos,
             ),
             stream=True,
         )

@@ -47,6 +47,7 @@ uv run pytest
 | [`goodminton render`](#goodminton-render) | Re-render `annotated.mp4` and `heatmap.png` from an existing `match_analysis.json` |
 | [`goodminton heatmap`](#goodminton-heatmap) | Generate BWF court movement heatmaps from an existing `match_analysis.json` |
 | [`goodminton trim-idle`](#goodminton-trim-idle) | Export a play-only MP4 with idle breaks between rallies removed |
+| [`goodminton highlight`](#goodminton-highlight) | Export a source-quality non-idle highlight MP4 with optional `Game N` label and HUDs |
 | [`goodminton eval`](#goodminton-eval) | Evaluate predicted rallies and point winners against ground truth |
 | [`goodminton colab-batch`](#goodminton-colab-batch) | Provision a Colab GPU VM and batch-analyze a Google Drive folder |
 
@@ -123,24 +124,26 @@ goodminton calibrate-ui sample_videos/match.mp4 -o outputs/calibrations/match.js
 
 ### `goodminton analyze`
 
-Run full badminton analysis (court calibration if omitted, 4-slot player tracking, shuttlecock tracking, active playtime segmentation, `heatmap.png`, `match_analysis.json`, CSV exports, and optional `annotated.mp4` / idle-trimmed MP4 / scoring).
+Run full badminton analysis (court calibration if omitted, 4-slot player tracking, shuttlecock tracking, active playtime segmentation, `heatmap.png`, `match_analysis.json`, CSV exports, and optional `annotated.mp4` / idle-trimmed MP4 / scoring / per-game highlights).
+
+When multiple video files or a directory are passed, Goodminton writes per-game analytics to `<output-dir>/analytics/` and automatically exports source-quality non-idle highlight MP4s (`game_1_<stem>_highlight.mp4`, `game_2_<stem>_highlight.mp4`, ...) with a `Game N` label badge into `<output-dir>/highlights/` (score HUD, minimap, and court/player overlays are disabled by default and can be enabled via flags).
 
 ```bash
-goodminton analyze VIDEO [OPTIONS]
+goodminton analyze VIDEO_OR_DIR [VIDEOS...] [OPTIONS]
 ```
 
 | Argument / Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `VIDEO` | `PATH` | *(required)* | Input video path |
-| `--calibration`, `-c` | `PATH` | `None` | Existing `calibration.json` path (runs auto-calibration if omitted) |
-| `--output-dir`, `-o` | `PATH` | `outputs` | Directory for output files |
+| `VIDEOS` | `PATH...` | *(required)* | One or more input video paths, or a directory containing videos |
+| `--calibration`, `-c` | `PATH` | `None` | Existing `calibration.json` path (or directory of `<stem>.json` calibrations for multi-video) |
+| `--output-dir`, `-o` | `PATH` | `outputs` | Directory for output files (or parent of `analytics/` and `highlights/` in multi-video mode) |
 | `--start` | `FLOAT` | `0.0` | Optional start offset in seconds |
 | `--duration` | `FLOAT` | `None` | Optional duration limit in seconds |
 | `--render-video` | `BOOL` | `False` | Render `annotated.mp4` alongside JSON/CSV/heatmap |
 | `--shuttle-backend` | `tracknetv3\|motion\|none` | `tracknetv3` | Shuttlecock tracking backend |
 | `--sample-fps` | `FLOAT` (`>=0.0`) | `25.0` | Target analysis frame rate cap (keeps native fps if source is `<= 25`; pass `0` for native source fps; use `10` for fast heatmaps/playtime) |
 | `--preprocess` | `native_16x9\|two_band\|letterbox` | `native_16x9` | TrackNetV3 crop preprocessing mode |
-| `--encoder` | `auto\|videotoolbox\|nvenc\|libx264` | `auto` | Video encoder for `--render-video` / `--export-playtime` |
+| `--encoder` | `auto\|videotoolbox\|nvenc\|libx264` | `auto` | Video encoder for `--render-video` / `--export-playtime` / highlights |
 | `--court-alpha` | `FLOAT` (`0.0..1.0`) | `0.18` | Opacity of court and net overlay lines (`0.0` hides them) |
 | `--device` | `auto\|mps\|cuda\|cpu` | `auto` | PyTorch / inference compute device |
 | `--batch-size` | `INT` (`>=8`) | `16` | Frame batch size for YOLO inference (`16` for M2/T4, `32` for L4/A100) |
@@ -152,11 +155,21 @@ goodminton analyze VIDEO [OPTIONS]
 | `--playtime` / `--no-playtime` | `BOOL` | `--playtime` | Segment active playtime vs. idle breaks (`playtime.csv`) |
 | `--playtime-heatmap` / `--full-heatmap` | `BOOL` | `--playtime-heatmap` | Filter `heatmap.png` and distance/speed stats to active playtime only |
 | `--export-playtime` | `BOOL` | `False` | Export an idle-trimmed `<video_stem>_playtime.mp4` |
+| `--highlights` / `--no-highlights` | `BOOL` | `None` *(auto on multi-video)* | Generate non-idle highlight videos in `highlights/` |
+| `--highlights-dir` | `PATH` | `<output_dir>/highlights` | Custom output directory for highlight videos |
+| `--game-label` | `STR` | `None` | Optional game label badge for single-video highlight export (multi-video auto-labels `Game 1`, `Game 2`, ...) |
+| `--highlight-score` / `--no-highlight-score` | `BOOL` | `--no-highlight-score` | Show score HUD on highlight videos |
+| `--highlight-minimap` / `--no-highlight-minimap` | `BOOL` | `--no-highlight-minimap` | Show 2D minimap on highlight videos |
+| `--highlight-overlays` / `--no-highlight-overlays` | `BOOL` | `--no-highlight-overlays` | Show court lines, player boxes, shuttle trail, and playtime HUD on highlight videos |
+| `--highlight-pad-s` | `FLOAT` (`0.0..3.0`) | `0.0` | Optional padding (seconds) before/after each active segment in highlight videos |
 
 **Examples:**
 ```bash
-# Default run (25 fps cap on 50/60 fps sources; native fps if <= 25 fps)
+# Default single-video run (25 fps cap on 50/60 fps sources; native fps if <= 25 fps)
 goodminton analyze sample_videos/match.mp4 -c outputs/calibrations/match.json -o outputs/match_out
+
+# Batch-analyze multiple games -> outputs/match_day/analytics/ + outputs/match_day/highlights/ (Game 1, Game 2, ...)
+goodminton analyze sample_videos/game1.mp4 sample_videos/game2.mp4 -c outputs/calibrations -o outputs/match_day
 
 # Fast heatmap + active-playtime video (~4x speedup on 50 fps sources)
 goodminton analyze sample_videos/match.mp4 -c outputs/calibrations/match.json --sample-fps 10 --export-playtime
@@ -256,6 +269,40 @@ goodminton trim-idle sample_videos/match.mp4 outputs/match_out/match_analysis.js
 
 ---
 
+### `goodminton highlight`
+
+Export a source-quality non-idle highlight MP4 from an existing `match_analysis.json`, with an optional `Game N` badge (clean video by default; score HUD, 2D minimap, and court/player overlays disabled by default and toggleable via flags).
+
+```bash
+goodminton highlight VIDEO ANALYSIS_JSON [OPTIONS]
+```
+
+| Argument / Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `VIDEO` | `PATH` | *(required)* | Input video path |
+| `ANALYSIS_JSON` | `PATH` | *(required)* | Existing `match_analysis.json` path |
+| `--output`, `-o` | `PATH` | `<json_dir>/<video_stem>_highlight.mp4` | Output highlight MP4 path |
+| `--game-label` | `STR` | `None` | Optional game label badge shown on top-left (e.g., `"Game 1"`) |
+| `--show-score-hud` / `--hide-score-hud` | `BOOL` | `--hide-score-hud` | Show top score HUD banner during highlight rendering |
+| `--show-minimap` / `--hide-minimap` | `BOOL` | `--hide-minimap` | Show 2D court minimap during highlight rendering |
+| `--show-overlays` / `--hide-overlays` | `BOOL` | `--hide-overlays` | Show court wireframe, player boxes, shuttle trail, and playtime HUD |
+| `--minimap-shuttle` / `--no-minimap-shuttle` | `BOOL` | `--no-minimap-shuttle` | Draw experimental 3D shuttlecock position on the 2D minimap |
+| `--court-alpha` | `FLOAT` (`0.0..1.0`) | `0.18` | Opacity of court and net overlay lines (when `--show-overlays` is enabled) |
+| `--pad-s` | `FLOAT` (`0.0..3.0`) | `0.0` | Optional padding (seconds) before/after each active segment |
+| `--match-source-quality` / `--standard-quality` | `BOOL` | `--match-source-quality` | Match source video/audio bitrate and quality |
+| `--encoder` | `auto\|videotoolbox\|nvenc\|libx264` | `auto` | Video encoder |
+| `--recompute-playtime` | `BOOL` | `False` | Recompute active playtime segments even if already present in JSON |
+| `--update-json` / `--no-update-json` | `BOOL` | `--update-json` | Persist recomputed playtime segments or player names back to `match_analysis.json` |
+| `--allow-empty` | `BOOL` | `False` | Exit 0 with a warning instead of failing if no active playtime segments are found |
+| `--near1`, `--near2`, `--far1`, `--far2` | `STR` | `None` | Override player display names |
+
+**Example:**
+```bash
+goodminton highlight sample_videos/match.mp4 outputs/match_out/match_analysis.json --game-label "Game 1"
+```
+
+---
+
 ### `goodminton eval`
 
 Evaluate predicted rally counts, rally timestamps (`±1.5 s` match window), and point winners against a ground-truth JSON file containing a `rallies` list (`start_s`, `end_s`, optional `winner_side`).
@@ -297,6 +344,12 @@ goodminton colab-batch [DRIVE_FOLDER] [OPTIONS]
 | `--sample-fps` | `FLOAT` (`>=0.0`) | `25.0` | Target analysis frame rate cap (`0` for native source fps; keeps native if source is `<= 25`) |
 | `--court-alpha` | `FLOAT` (`0.0..1.0`) | `0.18` | Opacity of court and net overlay lines |
 | `--export-playtime` | `BOOL` | `False` | Also export idle-trimmed `<stem>_playtime.mp4` for each video |
+| `--highlights` / `--no-highlights` | `BOOL` | `None` *(auto on multi-video)* | Generate non-idle game highlight MP4s in `<drive_folder>/highlights/` (`game_1_<stem>_highlight.mp4`, ...) |
+| `--highlights-only` | `BOOL` | `False` | Only generate highlight videos from existing `analytics/<stem>_match_analysis.json` without running tracking |
+| `--highlight-score` / `--no-highlight-score` | `BOOL` | `--no-highlight-score` | Show score HUD on highlight videos |
+| `--highlight-minimap` / `--no-highlight-minimap` | `BOOL` | `--no-highlight-minimap` | Show 2D minimap on highlight videos |
+| `--highlight-overlays` / `--no-highlight-overlays` | `BOOL` | `--no-highlight-overlays` | Show court lines, player boxes, shuttle trail, and playtime HUD on highlight videos |
+| `--highlight-pad-s` | `FLOAT` (`0.0..3.0`) | `0.0` | Optional padding (seconds) before/after each active segment in highlight videos |
 | `--calibrations-dir` | `PATH` | `outputs/calibrations` | Local folder with matching `<stem>.json` calibrations to upload and reuse on Colab |
 | `--overwrite` | `BOOL` | `False` | Re-analyze videos that already have outputs in `<drive_folder>/analytics/` |
 | `--keep-vm` | `BOOL` | `False` | Keep the Colab VM running after finishing instead of stopping it automatically |
@@ -310,6 +363,9 @@ goodminton colab-batch --list-vms
 
 # Batch-analyze a Drive folder on an L4 GPU (25 fps default cap)
 goodminton colab-batch "Badminton Matches 2026" --gpu L4 --export-playtime
+
+# Generate highlights only from existing analytics/ in Drive (skips ML tracking)
+goodminton colab-batch "https://drive.google.com/drive/folders/<FOLDER_ID>" --highlights-only --gpu L4
 ```
 
 ---
@@ -362,6 +418,7 @@ Running `goodminton analyze` writes the following to `--output-dir` (default `ou
 | `rallies.csv` / `shots.csv` | Experimental rally boundaries and shot speed metrics (populated when `--enable-scoring` is used) |
 | `annotated.mp4` | Optional rendered overlay video with 2D minimap, player boxes, and live playtime badge (`--render-video`) |
 | `<video_stem>_playtime.mp4` | Optional idle-trimmed highlight MP4 containing only active playtime (`--export-playtime`) |
+| `highlights/game_<N>_<video_stem>_highlight.mp4` | Source-quality non-idle highlight MP4 with `Game N` label badge (generated automatically for multi-video runs) |
 
 ---
 
