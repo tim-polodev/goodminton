@@ -41,6 +41,7 @@ class GpuSpec:
     track_fps: float
     render_fps: float
     notes: str
+    refine_fps: float = 90.0
 
 
 COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
@@ -48,9 +49,10 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         name="L4",
         vram_label="22.5 GB",
         batch_size=32,
-        default_cu_per_hr=2.50,
-        track_fps=25.0,
-        render_fps=140.0,
+        default_cu_per_hr=2.73,
+        track_fps=16.3,
+        render_fps=37.0,
+        refine_fps=90.0,
         notes="Recommended speed/cost balance; may occasionally hit capacity",
     ),
     GpuSpec(
@@ -60,6 +62,7 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         default_cu_per_hr=1.32,
         track_fps=5.6,
         render_fps=18.0,
+        refine_fps=35.0,
         notes="Most reliable availability; lowest hourly burn",
     ),
     GpuSpec(
@@ -67,8 +70,9 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         vram_label="24 GB",
         batch_size=32,
         default_cu_per_hr=3.00,
-        track_fps=22.0,
-        render_fps=120.0,
+        track_fps=14.5,
+        render_fps=34.0,
+        refine_fps=85.0,
         notes="Mid-tier GPU",
     ),
     GpuSpec(
@@ -76,8 +80,9 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         vram_label="40/80 GB",
         batch_size=32,
         default_cu_per_hr=8.50,
-        track_fps=40.0,
-        render_fps=180.0,
+        track_fps=26.0,
+        render_fps=40.0,
+        refine_fps=95.0,
         notes="Fastest mainstream GPU",
     ),
     GpuSpec(
@@ -85,8 +90,9 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         vram_label="80 GB",
         batch_size=32,
         default_cu_per_hr=14.00,
-        track_fps=52.0,
-        render_fps=200.0,
+        track_fps=34.0,
+        render_fps=55.0,
+        refine_fps=120.0,
         notes="Highest speed, highest CU burn",
     ),
     GpuSpec(
@@ -96,6 +102,7 @@ COLAB_VM_CATALOG: tuple[GpuSpec, ...] = (
         default_cu_per_hr=0.08,
         track_fps=1.2,
         render_fps=12.0,
+        refine_fps=25.0,
         notes="Fallback only; very slow for full video",
     ),
 )
@@ -302,9 +309,13 @@ def estimate_video_runtime_s(
     """Estimate analysis + render duration (seconds) for one video on `spec`."""
     fps = video.fps if video.fps > 0 else 30.0
     nb_frames = video.nb_frames if video.nb_frames > 0 else max(1, int(round(video.duration_s * fps)))
-    hl_s = (float(nb_frames) * 0.45 / max(1.0, spec.render_fps)) if (generate_highlights or video.highlight_only) else 0.0
+    if generate_highlights or video.highlight_only:
+        hl_fps = max(1.0, spec.render_fps * 1.25)
+        hl_s = (float(nb_frames) * 0.50 / hl_fps) + max(0.0, video.duration_s) * 0.15
+    else:
+        hl_s = 0.0
     if video.highlight_only:
-        return hl_s + 30.0
+        return hl_s + 35.0
     eff_fps, use_sample_fps = resolve_effective_fps(fps, sample_fps)
     if use_sample_fps:
         eff_frames = max(1.0, video.duration_s * eff_fps)
@@ -312,9 +323,10 @@ def estimate_video_runtime_s(
         eff_frames = float(nb_frames)
     pose_factor = 1.0 if enable_pose else 0.72
     track_s = (eff_frames / max(0.5, spec.track_fps)) * pose_factor
+    refine_s = eff_frames / max(5.0, spec.refine_fps)
     render_s = (float(nb_frames) / max(1.0, spec.render_fps)) if render_video else 0.0
-    per_video_io_s = 45.0
-    return track_s + render_s + hl_s + per_video_io_s
+    per_video_io_s = 95.0
+    return track_s + refine_s + render_s + hl_s + per_video_io_s
 
 
 def estimate_batch_cost(
@@ -324,7 +336,7 @@ def estimate_batch_cost(
     render_video: bool = True,
     sample_fps: float | None = 25.0,
     enable_pose: bool = True,
-    setup_overhead_s: float = 120.0,
+    setup_overhead_s: float = 150.0,
     generate_highlights: bool = False,
 ) -> BatchCostEstimate:
     """Estimate itemized and total runtime + Colab Compute Unit cost for a video batch."""
@@ -1396,7 +1408,7 @@ def run_colab_batch(
             render_video=render_video,
             sample_fps=sample_fps,
             enable_pose=enable_pose,
-            setup_overhead_s=30.0 if all_highlight_only else 120.0,
+            setup_overhead_s=45.0 if all_highlight_only else 150.0,
             generate_highlights=eff_highlights,
         )
         typer.echo("\n" + format_cost_table(est, balance_cu=balance))

@@ -921,4 +921,78 @@ def test_build_batch_analyze_script_includes_overwrite_and_resume_check() -> Non
     assert "outputs already present on Drive" in script
 
 
+def test_estimate_batch_cost_matches_measured_l4_benchmarks() -> None:
+    l4 = cr.get_vm_spec("L4")
+
+    # Cau long 19122026: 9 full 1080p@29.97 videos with render + highlights -> actual 14726s, 11.10 CUs
+    full_specs = [
+        (520, 15598),
+        (479, 14360),
+        (520, 15586),
+        (562, 16832),
+        (439, 13165),
+        (500, 14992),
+        (549, 16442),
+        (427, 12804),
+        (405, 12141),
+    ]
+    full_videos = [
+        cr.VideoProbeInfo(
+            name=f"v{i}.mp4",
+            stem=f"v{i}",
+            path=f"/content/drive/MyDrive/Matches/v{i}.mp4",
+            size_bytes=1_500_000_000,
+            width=1920,
+            height=1080,
+            fps=29.97,
+            duration_s=float(dur),
+            nb_frames=nbf,
+        )
+        for i, (dur, nbf) in enumerate(full_specs, start=1)
+    ]
+    full_est = cr.estimate_batch_cost(
+        full_videos,
+        l4,
+        live_cu_per_hr=2.73,
+        render_video=True,
+        sample_fps=25.0,
+        enable_pose=True,
+        generate_highlights=True,
+    )
+    assert full_est.total_runtime_s == pytest.approx(14726.0, rel=0.05)
+    assert full_est.total_cu == pytest.approx(11.10, rel=0.05)
+
+    # Cau long 05122026: 4 highlight-only 1080p@50 videos -> actual ~1642s
+    hl_specs = [
+        (559, 27959),
+        (781, 39050),
+        (431, 21550),
+        (612, 30600),
+    ]
+    hl_videos = [
+        cr.VideoProbeInfo(
+            name=f"h{i}.mp4",
+            stem=f"h{i}",
+            path=f"/content/drive/MyDrive/Matches/h{i}.mp4",
+            size_bytes=2_000_000_000,
+            width=1920,
+            height=1080,
+            fps=50.0,
+            duration_s=float(dur),
+            nb_frames=nbf,
+            highlight_only=True,
+        )
+        for i, (dur, nbf) in enumerate(hl_specs, start=1)
+    ]
+    hl_est = cr.estimate_batch_cost(
+        hl_videos,
+        l4,
+        live_cu_per_hr=2.73,
+        setup_overhead_s=45.0,
+        generate_highlights=True,
+    )
+    assert hl_est.total_runtime_s == pytest.approx(1642.0, rel=0.20)
+
+
+
 
